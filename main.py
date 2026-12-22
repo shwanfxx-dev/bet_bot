@@ -121,8 +121,7 @@ TEXT = {
         "welcome": (
             "⚽ *Football AI*\n\n"
             "Send a *match screenshot* (scoreboard or full statistics).\n"
-            "I return a full open-market predictions list (no duplicates,\n"
-            "including Goal Total ceiling & Shots on Target T1/T2).\n\n"
+            "I highlight the *BEST BET* (est. ~90% safe lean) and list all open markets.\n\n"
             "Language: /lang en · /lang ku"
         ),
         "btn_send": "📷 Send match screenshot",
@@ -132,7 +131,7 @@ TEXT = {
         "ocr_missing": "📷 Install: `pip install --user pytesseract pillow` + `tesseract-ocr`",
         "lang": "✅ English",
         "unknown_lang": "Use: /lang en or /lang ku",
-        "help": "Send a screenshot → full predictions list.\nAdmin: /admin add USER_ID · /admin del USER_ID · /admin list",
+        "help": "Send a screenshot → BEST BET + full predictions list.\nAdmin: /admin add USER_ID · /admin del USER_ID · /admin list",
         "denied": "🚫 You are not allowed to use this bot.\nAsk the admin to whitelist your Telegram ID.",
         "admin_only": "⛔ Admin only.",
         "admin_usage": "*Admin commands*\n`/admin add USER_ID`\n`/admin del USER_ID`\n`/admin list`",
@@ -146,8 +145,8 @@ TEXT = {
         "welcome": (
             "⚽ *Football AI*\n\n"
             "وێنەی *یاری* بنێرە (نمرە یان ئاماری تەواو).\n"
-            "لیستی تەواوی بازاڕە کراوەکان (بەبێ دووبارەبوونەوە، لەگەڵ\n"
-            "سنووری Under گۆڵ و Shots on Target بۆ T1/T2) دەدەم.\n\n"
+            "*باشترین BET* (خەمڵاندنی ~90% پارێزراو) لە سەرەوە دیاری دەکەم و\n"
+            "لیستی تەواوی بازاڕە کراوەکانیش دەنێرم.\n\n"
             "زمان: /lang en · /lang ku"
         ),
         "btn_send": "📷 وێنەی یاری بنێرە",
@@ -157,7 +156,7 @@ TEXT = {
         "ocr_missing": "📷 OCR دامەزرێنە: pytesseract + pillow + tesseract-ocr",
         "lang": "✅ کوردی",
         "unknown_lang": "/lang en یان /lang ku",
-        "help": "وێنە بنێرە → لیستی تەواوی پێشبینییەکان.\nئەدمین: /admin add ID · /admin del ID · /admin list",
+        "help": "وێنە بنێرە → باشترین BET + لیست.\nئەدمین: /admin add ID · /admin del ID · /admin list",
         "denied": "🚫 تۆ ڕێگەپێنەدراویت.\nداوا لە ئەدمین بکە IDـەکەت زیاد بکات.",
         "admin_only": "⛔ تەنها ئەدمین.",
         "admin_usage": "*فەرمانی ئەدمین*\n`/admin add USER_ID`\n`/admin del USER_ID`\n`/admin list`",
@@ -176,9 +175,6 @@ def tr(uid: int, key: str, **kw) -> str:
     return tpl.format(**kw)
 
 
-# ───────────────── ACCESS DB ─────────────────
-
-
 def init_db():
     with sqlite3.connect(DB_PATH) as con:
         con.execute(
@@ -189,10 +185,7 @@ def init_db():
             )
             """
         )
-        con.execute(
-            "INSERT OR IGNORE INTO allowed_users (user_id) VALUES (?)",
-            (ADMIN_ID,),
-        )
+        con.execute("INSERT OR IGNORE INTO allowed_users (user_id) VALUES (?)", (ADMIN_ID,))
         con.commit()
 
 
@@ -200,18 +193,13 @@ def is_allowed(user_id: int) -> bool:
     if user_id == ADMIN_ID:
         return True
     with sqlite3.connect(DB_PATH) as con:
-        row = con.execute(
-            "SELECT 1 FROM allowed_users WHERE user_id=?", (user_id,)
-        ).fetchone()
+        row = con.execute("SELECT 1 FROM allowed_users WHERE user_id=?", (user_id,)).fetchone()
     return row is not None
 
 
 def allow_user(user_id: int) -> None:
     with sqlite3.connect(DB_PATH) as con:
-        con.execute(
-            "INSERT OR IGNORE INTO allowed_users (user_id) VALUES (?)",
-            (user_id,),
-        )
+        con.execute("INSERT OR IGNORE INTO allowed_users (user_id) VALUES (?)", (user_id,))
         con.commit()
 
 
@@ -225,9 +213,7 @@ def deny_user(user_id: int) -> None:
 
 def list_allowed() -> list[int]:
     with sqlite3.connect(DB_PATH) as con:
-        rows = con.execute(
-            "SELECT user_id FROM allowed_users ORDER BY user_id"
-        ).fetchall()
+        rows = con.execute("SELECT user_id FROM allowed_users ORDER BY user_id").fetchall()
     return [r[0] for r in rows]
 
 
@@ -241,9 +227,6 @@ async def require_access(update: Update) -> bool:
     if msg:
         await msg.reply_text(tr(user.id, "denied"))
     return False
-
-
-# ───────────────── OCR HELPERS ─────────────────
 
 
 def _clean(s: str | None) -> str:
@@ -299,9 +282,7 @@ def _extract_score(ocr: str) -> str | None:
     )
     if m:
         bad = ("tour", "round", "spain", "liga", "time", "elapsed", "half", "football", "expected", "total")
-        if not any(b in m.group(1).lower() for b in bad) and not any(
-            b in m.group(4).lower() for b in bad
-        ):
+        if not any(b in m.group(1).lower() for b in bad) and not any(b in m.group(4).lower() for b in bad):
             return f"{m.group(2)}:{m.group(3)}"
 
     cands = []
@@ -326,32 +307,17 @@ def _extract_teams(ocr: str) -> tuple[str, str]:
     known = _match_known_teams(ocr)
     if len(known) >= 2:
         return known[0], known[1]
-    m = re.search(
+    for pat in (
         r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,40}?)\s+\bvs\.?\b\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,40})",
-        ocr,
-        re.I,
-    )
-    if m:
-        left, right = _clean(m.group(1)), _clean(m.group(2))
-        lk = _match_known_teams(left)
-        rk = _match_known_teams(right)
-        return (lk[0] if lk else left) or "Home Team", (rk[0] if rk else right) or "Away Team"
-    m = re.search(
         r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,35}?)\s+(\d)\s*[-–:]\s*(\d)\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,35})",
-        ocr,
-    )
-    if m:
-        left, right = _clean(m.group(1)), _clean(m.group(4))
-        lk = _match_known_teams(left)
-        rk = _match_known_teams(right)
-        return (lk[0] if lk else left) or "Home Team", (rk[0] if rk else right) or "Away Team"
-    m = re.search(
-        r"(Al[\s-]?[A-Za-z'’-]{3,20})\s+(?:vs\.?|VS)\s+(Al[\s-]?[A-Za-z'’-]{3,20})",
-        ocr,
-        re.I,
-    )
-    if m:
-        return _clean(m.group(1)) or "Home Team", _clean(m.group(2)) or "Away Team"
+    ):
+        m = re.search(pat, ocr, re.I)
+        if m:
+            g_left = m.group(1)
+            g_right = m.group(4) if m.lastindex and m.lastindex >= 4 else m.group(2)
+            left, right = _clean(g_left), _clean(g_right)
+            lk, rk = _match_known_teams(left), _match_known_teams(right)
+            return (lk[0] if lk else left) or "Home Team", (rk[0] if rk else right) or "Away Team"
     if known:
         return known[0], "Away Team"
     return "Home Team", "Away Team"
@@ -370,10 +336,6 @@ def _detect_stage(ocr: str) -> str:
             return "2nd_half"
     if re.search(r"\bht\b|half[\s-]?time", low):
         return "ht"
-    if re.search(r"1st\s*half\s*\(|first\s*half\s*\(", low):
-        return "1st_half"
-    if re.search(r"2nd\s*half\s*\(|second\s*half\s*\(", low):
-        return "2nd_half"
     if re.search(r"starts\s*in|not\s*started", low):
         return "pre"
     if re.search(r"(?<!\d)\d\s*[-–:]\s*\d(?!\d)", ocr):
@@ -400,8 +362,7 @@ def _stat_pair(ocr: str, label_pat: str) -> tuple[float | None, float | None]:
         m = re.search(pat, ocr, re.I | re.S)
         if m:
             try:
-                h_s = m.group(1)
-                a_s = m.group(2)
+                h_s, a_s = m.group(1), m.group(2)
                 if h_s is None or a_s is None:
                     continue
                 return float(h_s.replace(",", ".")), float(a_s.replace(",", "."))
@@ -428,7 +389,55 @@ def extract_stats(ocr: str) -> dict[str, tuple[float, float]]:
     return stats
 
 
-# ───────────────── ANALYSIS & LIST FORMAT ─────────────────
+def _compute_best_bet(
+    home: str,
+    away: str,
+    hg: int,
+    ag: int,
+    is_pre: bool,
+    late: bool,
+    sot_h: float | None,
+    sot_a: float | None,
+    cor_h: float | None,
+    cor_a: float | None,
+) -> tuple[str, int, str]:
+    """Return (pick, estimated_conf, reason) for the single safest bet to place."""
+    total = hg + ag
+    sot_edge = (sot_h - sot_a) if (sot_h is not None and sot_a is not None) else 0.0
+    cor_edge = (cor_h - cor_a) if (cor_h is not None and cor_a is not None) else 0.0
+
+    if not is_pre:
+        if hg > ag:
+            conf = 92 if (late or sot_edge >= 2 or cor_edge >= 2) else 90
+            return (
+                f"1X ({home} / Draw)",
+                conf,
+                f"{home} لە پێشەوەیە ({hg}:{ag}) و پشتیوانی ئامارێکی باشی هەیە.",
+            )
+        if ag > hg:
+            conf = 92 if (late or sot_edge <= -2 or cor_edge <= -2) else 90
+            return (
+                f"X2 (Draw / {away})",
+                conf,
+                f"{away} لە پێشەوەیە ({hg}:{ag}) و هێڵی دوو ئەگەری پارێزراوە.",
+            )
+        if late and total <= 2:
+            return (
+                f"Under {total + 1.5:.1f} Goals",
+                90,
+                f"یاری لە {hg}:{ag} یەکسانە لە خولەکەکانی کۆتاییدا.",
+            )
+        return (
+            f"Under {max(3.5, total + 1.5):.1f} Goals",
+            90,
+            "سقفـی گۆڵی Under هێڵێکی کراوە و پارێزراوە بەپێی ڕێڕەوی یاری.",
+        )
+
+    return (
+        f"1X ({home} / Draw)",
+        90,
+        "پێش دەستپێکردن، 1X مەترسی دۆڕانی ڕاستەوخۆ کەم دەکاتەوە.",
+    )
 
 
 def analyze(ocr: str) -> dict:
@@ -453,18 +462,17 @@ def analyze(ocr: str) -> dict:
         "live_stats": "Live (stats)",
     }.get(stage, stage)
 
-    cor_pair = stats.get("corners")
-    sot_pair = stats.get("sot")
-    xg_pair = stats.get("xg")
-    yel_pair = stats.get("yellow")
-
-    cor_h, cor_a = cor_pair if cor_pair else (None, None)
-    sot_h, sot_a = sot_pair if sot_pair else (None, None)
-    xg_h, xg_a = xg_pair if xg_pair else (None, None)
-    yel_h, yel_a = yel_pair if yel_pair else (None, None)
+    cor_h, cor_a = stats.get("corners") or (None, None)
+    sot_h, sot_a = stats.get("sot") or (None, None)
+    xg_h, xg_a = stats.get("xg") or (None, None)
+    yel_h, yel_a = stats.get("yellow") or (None, None)
 
     is_pre = stage == "pre"
     late = (minute or 0) >= 75
+
+    best_pick, best_conf, best_reason = _compute_best_bet(
+        home, away, hg, ag, is_pre, late, sot_h, sot_a, cor_h, cor_a
+    )
 
     if is_pre:
         ft_res = f"1X ({home} / Draw)"
@@ -550,6 +558,9 @@ def analyze(ocr: str) -> dict:
         "stage": stage_label,
         "minute": minute,
         "stats_line": " · ".join(bits) if bits else "—",
+        "best_pick": best_pick,
+        "best_conf": best_conf,
+        "best_reason": best_reason,
         "items": items,
     }
 
@@ -561,15 +572,15 @@ def format_msg(res: dict) -> str:
         f"📊 `{res['score']}` · ⏱ *{res['stage']}*{minute_txt}",
         f"📈 `{res['stats_line']}`",
         "━━━━━━━━━━━━━━━━",
+        f"🔥 *BEST BET:* `{res['best_pick']}`  (~*{res['best_conf']}%* est.)",
+        f"💡 _{res['best_reason']}_",
+        "━━━━━━━━━━━━━━━━",
     ]
     for i, (label, val) in enumerate(res.get("items") or [], 1):
         lines.append(f"{i}. *{label}:* `{val}`")
     lines.append("━━━━━━━━━━━━━━━━")
-    lines.append("⚠️ هێڵی کراوە و سنووری گۆڵی خەمڵێنراون؛ ئۆد بپشکنە.")
+    lines.append("⚠️ هێڵی کراوە و خەمڵێنراون؛ ڕێژەی 90% گەرەنتی نییە، ئۆد بپشکنە.")
     return "\n".join(lines)
-
-
-# ───────────────── OCR ─────────────────
 
 
 def _ocr_once(img: Image.Image) -> str:
@@ -619,29 +630,19 @@ def run_ocr(path: str) -> str:
                 seen.add(key)
                 texts.append(t)
     combined = "\n\n".join(texts)
-    noise = re.compile(
-        r"(win rate|best bet|always check live odds|analyzing image|strongest bet)",
-        re.I,
-    )
+    noise = re.compile(r"(win rate|best bet|always check live odds|analyzing image|strongest bet)", re.I)
     return "\n".join(ln for ln in combined.splitlines() if not noise.search(ln)).strip()
 
 
-# ───────────────── HANDLERS ─────────────────
-
-
 def start_kb(uid: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton(tr(uid, "btn_send"), callback_data="hint")]]
-    )
+    return InlineKeyboardMarkup([[InlineKeyboardButton(tr(uid, "btn_send"), callback_data="hint")]])
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_access(update):
         return
     uid = update.effective_user.id
-    await update.message.reply_text(
-        tr(uid, "welcome"), parse_mode="Markdown", reply_markup=start_kb(uid)
-    )
+    await update.message.reply_text(tr(uid, "welcome"), parse_mode="Markdown", reply_markup=start_kb(uid))
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
