@@ -536,11 +536,17 @@ def analyze(ocr: str) -> dict:
             elif stage in ("1st_half", "ht") and total == 0:
                 add("Match Result", "Draw (1st Half) — X", 91, "0-0 half lean.", "result_draw")
 
-    # ── GOALS: NEVER suggest settled Over/Under ──
-    # Over L is SETTLED (already won) when total > L  → skip
-    # Under L is LOST when total > L                 → skip
+    # ── GOALS: pair Over + Under (only OPEN lines) ──
+    # Over L settled if total > L → never add
+    # Under L lost if total > L   → never add
     if stage == "pre":
-        add("Total Goals", "Over 1.5", 90, "Most matches clear 2+ goals.", "goals_over")
+        add(
+            "Total Goals",
+            "Over 1.5  +  Under 4.5",
+            91,
+            "Pair: most matches clear 2 goals, rarely explode past 4–5.",
+            "goals_pair",
+        )
         add(
             "Match Result",
             f"Double Chance 1X — {home} or Draw",
@@ -551,33 +557,94 @@ def analyze(ocr: str) -> dict:
         add("BTTS", "BTTS — YES", 90, "Both teams score often in open games.", "btts")
         add("Corners", "Over 8.5 Corners", 90, "Typical full-match corner totals ~9–11.", "corners")
     else:
-        # Prefer Under when goals already on board and line still open
-        if total >= 2 or late:
-            for line in (5.5, 4.5, 3.5, 2.5):
-                if total <= line:  # still open for Under
-                    room = line - total
-                    conf = 94 if (late and room >= 1.0) else 91
-                    add(
-                        "Total Goals",
-                        f"Under {line}",
-                        conf,
-                        f"Score {score} — Under {line} still open"
-                        + (f" ({minute}')" if minute else "")
-                        + ".",
-                        "goals_under",
-                    )
+        # Build goal range: remaining goals expected is small late / when lead big
+        # Suggest Over (next open) + Under (ceiling still open)
+        over_line = None
+        under_line = None
+
+        # next Over still open: smallest X.5 with total <= X.5 (not yet won)
+        for cand in (0.5, 1.5, 2.5, 3.5, 4.5):
+            if total <= cand:
+                # Over cand is open only if total <= cand
+                # but if total == 2 and cand == 1.5 → total > 1.5 → settled, skip
+                if total > cand:
+                    continue
+                # Prefer meaningful overs: not Over 0.5 when already 0 and early? OK
+                # Skip Over if already equal to total and line is integer edge — X.5 lines:
+                # Over 1.5 open when total is 0 or 1
+                if total < cand:
+                    over_line = cand
+                    break
+                # total == cand means still need a goal for over on X.5? 
+                # Over 1.5 with total 1: still open (need 1 more). total <= 1.5 and need total >= 2
+                if total <= cand:
+                    over_line = cand
                     break
 
-        # Over only if NOT already past the line
-        if total == 0 and stage in ("1st_half", "ht", "live_stats"):
+        # Under ceiling: smallest high line that still has room, stronger late
+        for cand in (2.5, 3.5, 4.5, 5.5):
+            if total <= cand:
+                under_line = cand
+                # prefer tighter ceiling when late or many goals already
+                if late or total >= 2:
+                    break
+
+        if over_line is not None and under_line is not None and over_line < under_line:
+            need = over_line - total + 0.5  # rough "goals still needed" messaging
+            room = under_line - total
+            conf = 93 if late else 91
             add(
                 "Total Goals",
-                "Over 1.5",
+                f"Over {over_line}  +  Under {under_line}",
+                conf,
+                f"Score {score}: still need goals for Over {over_line}, "
+                f"but likely not more than ~{room:.0f} extra (Under {under_line}).",
+                "goals_pair",
+            )
+        elif under_line is not None and (total >= 2 or late):
+            room = under_line - total
+            conf = 94 if (late and room >= 1) else 91
+            add(
+                "Total Goals",
+                f"Under {under_line}",
+                conf,
+                f"Score {score} — at most ~{room:.0f} more goals expected "
+                f"(Under {under_line} still open)"
+                + (f" at {minute}'" if minute else "")
+                + ".",
+                "goals_under",
+            )
+        elif over_line is not None and total <= 1:
+            add(
+                "Total Goals",
+                f"Over {over_line}",
                 90,
-                "Still 0-0; Over 1.5 remains open.",
+                f"Score {score}; Over {over_line} still open.",
                 "goals_over",
             )
-        # Never Over 1.5 when total >= 2, never Over 2.5 when total >= 3, etc.
+
+        # Always state "how many more goals max" when we have a live score
+        if total >= 0 and stage != "pre":
+            # max extra goals lean: 0–1 late, 1–2 mid, 2–3 early
+            if very_late:
+                max_extra = 1
+            elif late:
+                max_extra = 1
+            elif mid:
+                max_extra = 2
+            else:
+                max_extra = 3
+            ceiling = total + max_extra + 0.5
+            # only if Under ceiling open
+            if total <= ceiling:
+                add(
+                    "Total Goals",
+                    f"Under {ceiling}",
+                    92 if late else 90,
+                    f"From {score}, expect at most ~{max_extra} more goal(s) "
+                    f"→ Under {ceiling}.",
+                    "goals_ceiling",
+                )
 
         if stage in ("ht", "2nd_half", "live_stats") and not very_late:
             add(
@@ -750,7 +817,7 @@ def analyze(ocr: str) -> dict:
     selected: list[dict] = []
     used: set[str] = set()
     result_group = {"result_dc", "result_win", "result_draw", "result_sot", "result_xg"}
-    goal_group = {"goals_over", "goals_under", "goals_2h", "team_under", "team_xg", "btts"}
+    goal_group = {"goals_over", "goals_under", "goals_pair", "goals_ceiling", "goals_2h", "team_under", "team_xg", "btts"}
     rc = gc = 0
 
     for b in pool:
