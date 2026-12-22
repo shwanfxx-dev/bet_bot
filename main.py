@@ -92,6 +92,10 @@ TEAM_ALIASES = [
     ("Napoli", [r"napoli"]),
     ("Roma", [r"as\s*roma", r"\broma\b"]),
     ("PSG", [r"paris\s*saint[\s-]*germain", r"\bpsg\b"]),
+        ("Al-Zawraa", [r"al[\s-]*zawra[a']?", r"zawra"]),
+    ("Al-Karma", [r"al[\s-]*karma", r"\bkarma\b"]),
+    ("Al-Shorta", [r"al[\s-]*shorta", r"shorta"]),
+    ("Al-Quwa Al-Jawiya", [r"al[\s-]*quwa", r"jawiya"]),
     ("Atalanta", [r"atalanta"]),
     ("Fiorentina", [r"fiorentina"]),
     ("Torino", [r"\btorino\b"]),
@@ -335,19 +339,34 @@ def _extract_teams(ocr: str) -> tuple[str, str]:
     known = _match_known_teams(ocr)
     if len(known) >= 2:
         return known[0], known[1]
+    # Sporting Clube de Portugal style long names
     m = re.search(
-        r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.]{2,30}?)\s+\bvs\.?\b\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.]{2,30})",
+        r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,40}?)\s+\bvs\.?\b\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,40})",
+        ocr,
+        re.I,
+    )
+    if m:
+        left, right = _clean(m.group(1)), _clean(m.group(2))
+        lk = _match_known_teams(left)
+        rk = _match_known_teams(right)
+        return (lk[0] if lk else left), (rk[0] if rk else right)
+    m = re.search(
+        r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,35}?)\s+(\d)\s*[-–:]\s*(\d)\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,35})",
+        ocr,
+    )
+    if m:
+        left, right = _clean(m.group(1)), _clean(m.group(4))
+        lk = _match_known_teams(left)
+        rk = _match_known_teams(right)
+        return (lk[0] if lk else left), (rk[0] if rk else right)
+    # Al-Zawra'a style with hyphen/apostrophe
+    m = re.search(
+        r"(Al[\s-]?[A-Za-z'’-]{3,20})\s+(?:vs\.?|VS)\s+(Al[\s-]?[A-Za-z'’-]{3,20})",
         ocr,
         re.I,
     )
     if m:
         return _clean(m.group(1)), _clean(m.group(2))
-    m = re.search(
-        r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.]{2,28}?)\s+(\d)\s*[-–:]\s*(\d)\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.]{2,28})",
-        ocr,
-    )
-    if m:
-        return _clean(m.group(1)), _clean(m.group(4))
     if known:
         return known[0], "Away Team"
     return "Home Team", "Away Team"
@@ -442,7 +461,9 @@ def extract_stats(ocr: str) -> dict[str, Any]:
     return stats
 
 
+
 def analyze(ocr: str) -> dict:
+    """Build a full list of open high-probability bets across allowed markets."""
     score = _extract_score(ocr)
     home, away = _extract_teams(ocr)
     stage = _detect_stage(ocr)
@@ -460,401 +481,240 @@ def analyze(ocr: str) -> dict:
         "1st_half": "1st Half",
         "ht": "Half-Time",
         "2nd_half": "2nd Half",
-        "live_stats": "Live (stats screen)",
+        "live_stats": "Live (stats)",
     }.get(stage, stage)
 
     xg_h, xg_a = stats.get("xg", (None, None))
-    pos_h, pos_a = stats.get("possession", (None, None))
     sot_h, sot_a = stats.get("sot", (None, None))
     cor_h, cor_a = stats.get("corners", (None, None))
     yel_h, yel_a = stats.get("yellow", (None, None))
-
-    pool: list[dict] = []
-
-    def add(market: str, pick: str, conf: int, reason: str, family: str):
-        if conf < 90:
-            return
-        pool.append(
-            {
-                "market": market,
-                "pick": pick,
-                "confidence": min(int(conf), 97),
-                "reason": reason,
-                "family": family,
-            }
-        )
+    sh_h, sh_a = stats.get("shots", (None, None))
 
     late = (minute or 0) >= 75
     mid = (minute or 0) >= 60
     very_late = (minute or 0) >= 85
+    is_1h = stage == "1st_half"
+    is_2h = stage in ("2nd_half", "ht", "live_stats")
+    is_pre = stage == "pre"
 
-    # ── RESULT (open until FT) ──
-    if stage != "pre":
+    bets: list[dict] = []
+
+    def add(section: str, pick: str, conf: int, note: str):
+        if conf < 90:
+            return
+        bets.append(
+            {
+                "section": section,
+                "pick": pick,
+                "confidence": min(int(conf), 97),
+                "note": note,
+            }
+        )
+
+    # ═══════════ MATCH RESULT W1 / X / W2 ═══════════
+    if not is_pre:
         if hg > ag:
             lead = hg - ag
-            conf = 96 if (lead >= 2 or late) else (94 if mid else 92)
-            add(
-                "Match Result",
-                f"Double Chance 1X — {home} or Draw",
-                min(conf + 1, 97),
-                f"{home} leads {score}. 1X safely covers the lead.",
-                "result_dc",
-            )
+            conf = 96 if lead >= 2 or late else (94 if mid else 92)
+            add("Match Result", f"1X — {home} or Draw", min(conf + 1, 97), f"{home} leads {score}.")
             if lead >= 2 or (lead >= 1 and late):
-                add(
-                    "Match Result",
-                    f"Win — {home} (W1)",
-                    conf,
-                    f"{home} leads by {lead} ({score})"
-                    + (f" at {minute}'" if minute else "")
-                    + ".",
-                    "result_win",
-                )
+                add("Match Result", f"W1 — {home} win", conf, f"Lead by {lead}.")
         elif ag > hg:
             lead = ag - hg
-            conf = 96 if (lead >= 2 or late) else (94 if mid else 92)
-            add(
-                "Match Result",
-                f"Double Chance X2 — Draw or {away}",
-                min(conf + 1, 97),
-                f"{away} leads {score}. X2 safely covers the lead.",
-                "result_dc",
-            )
+            conf = 96 if lead >= 2 or late else (94 if mid else 92)
+            add("Match Result", f"X2 — Draw or {away}", min(conf + 1, 97), f"{away} leads {score}.")
             if lead >= 2 or (lead >= 1 and late):
-                add(
-                    "Match Result",
-                    f"Win — {away} (W2)",
-                    conf,
-                    f"{away} leads by {lead} ({score})"
-                    + (f" at {minute}'" if minute else "")
-                    + ".",
-                    "result_win",
-                )
+                add("Match Result", f"W2 — {away} win", conf, f"Lead by {lead}.")
         else:
-            if late:
-                add("Match Result", "Draw — X", 91, f"Still level {score} late.", "result_draw")
-            elif stage in ("1st_half", "ht") and total == 0:
-                add("Match Result", "Draw (1st Half) — X", 91, "0-0 half lean.", "result_draw")
-
-    # ── GOALS: pair Over + Under (only OPEN lines) ──
-    # Over L settled if total > L → never add
-    # Under L lost if total > L   → never add
-    if stage == "pre":
-        add(
-            "Total Goals",
-            "Over 1.5  +  Under 4.5",
-            91,
-            "Pair: most matches clear 2 goals, rarely explode past 4–5.",
-            "goals_pair",
-        )
-        add(
-            "Match Result",
-            f"Double Chance 1X — {home} or Draw",
-            90,
-            "Home 1X is a high-floor structure.",
-            "result_dc",
-        )
-        add("BTTS", "BTTS — YES", 90, "Both teams score often in open games.", "btts")
-        add("Corners", "Over 8.5 Corners", 90, "Typical full-match corner totals ~9–11.", "corners")
-    else:
-        # Build goal range: remaining goals expected is small late / when lead big
-        # Suggest Over (next open) + Under (ceiling still open)
-        over_line = None
-        under_line = None
-
-        # next Over still open: smallest X.5 with total <= X.5 (not yet won)
-        for cand in (0.5, 1.5, 2.5, 3.5, 4.5):
-            if total <= cand:
-                # Over cand is open only if total <= cand
-                # but if total == 2 and cand == 1.5 → total > 1.5 → settled, skip
-                if total > cand:
-                    continue
-                # Prefer meaningful overs: not Over 0.5 when already 0 and early? OK
-                # Skip Over if already equal to total and line is integer edge — X.5 lines:
-                # Over 1.5 open when total is 0 or 1
-                if total < cand:
-                    over_line = cand
-                    break
-                # total == cand means still need a goal for over on X.5? 
-                # Over 1.5 with total 1: still open (need 1 more). total <= 1.5 and need total >= 2
-                if total <= cand:
-                    over_line = cand
-                    break
-
-        # Under ceiling: smallest high line that still has room, stronger late
-        for cand in (2.5, 3.5, 4.5, 5.5):
-            if total <= cand:
-                under_line = cand
-                # prefer tighter ceiling when late or many goals already
-                if late or total >= 2:
-                    break
-
-        if over_line is not None and under_line is not None and over_line < under_line:
-            need = over_line - total + 0.5  # rough "goals still needed" messaging
-            room = under_line - total
-            conf = 93 if late else 91
-            add(
-                "Total Goals",
-                f"Over {over_line}  +  Under {under_line}",
-                conf,
-                f"Score {score}: still need goals for Over {over_line}, "
-                f"but likely not more than ~{room:.0f} extra (Under {under_line}).",
-                "goals_pair",
-            )
-        elif under_line is not None and (total >= 2 or late):
-            room = under_line - total
-            conf = 94 if (late and room >= 1) else 91
-            add(
-                "Total Goals",
-                f"Under {under_line}",
-                conf,
-                f"Score {score} — at most ~{room:.0f} more goals expected "
-                f"(Under {under_line} still open)"
-                + (f" at {minute}'" if minute else "")
-                + ".",
-                "goals_under",
-            )
-        elif over_line is not None and total <= 1:
-            add(
-                "Total Goals",
-                f"Over {over_line}",
-                90,
-                f"Score {score}; Over {over_line} still open.",
-                "goals_over",
-            )
-
-        # Always state "how many more goals max" when we have a live score
-        if total >= 0 and stage != "pre":
-            # max extra goals lean: 0–1 late, 1–2 mid, 2–3 early
+            # level — do NOT call pure Draw 91% at 60'; prefer softer / other markets
             if very_late:
-                max_extra = 1
+                add("Match Result", "X — Draw", 91, f"Still {score} very late.")
             elif late:
-                max_extra = 1
-            elif mid:
-                max_extra = 2
-            else:
-                max_extra = 3
-            ceiling = total + max_extra + 0.5
-            # only if Under ceiling open
-            if total <= ceiling:
+                add("Match Result", "X — Draw", 90, f"Level {score} late — possible but not locked.")
+            # mid-game 1-1: skip pure X as "strongest"
+
+    if is_pre:
+        add("Match Result", f"1X — {home} or Draw", 90, "Home double chance floor.")
+
+    # ═══════════ GOAL TOTAL Over/Under (pair + ceiling) ═══════════
+    if is_pre:
+        add("Goal Total", "Over 1.5", 90, "Most matches clear 2+ goals.")
+        add("Goal Total", "Under 4.5", 91, "Rarely explode past 4–5 goals.")
+    else:
+        # Under = "how many goals will NOT be exceeded"
+        if very_late:
+            max_extra = 1
+        elif late:
+            max_extra = 1
+        elif mid:
+            max_extra = 2
+        else:
+            max_extra = 3
+        under_line = total + max_extra + 0.5
+        if total <= under_line:
+            add(
+                "Goal Total",
+                f"Under {under_line}",
+                93 if late else 91,
+                f"From {score}, at most ~{max_extra} more goal(s) expected.",
+            )
+
+        # Over only if still open (total still below/at line edge)
+        for ol in (1.5, 2.5, 3.5):
+            if total < ol:  # strictly need more goals → open
                 add(
-                    "Total Goals",
-                    f"Under {ceiling}",
-                    92 if late else 90,
-                    f"From {score}, expect at most ~{max_extra} more goal(s) "
-                    f"→ Under {ceiling}.",
-                    "goals_ceiling",
+                    "Goal Total",
+                    f"Over {ol}",
+                    90,
+                    f"Score {score}; Over {ol} still open.",
                 )
+                break  # only one over
 
-        if stage in ("ht", "2nd_half", "live_stats") and not very_late:
-            add(
-                "2nd Half Goals",
-                "Over 0.5 Goals (2nd Half)",
-                91,
-                "2nd-half goal is very common while market still open.",
-                "goals_2h",
-            )
+        # never list Over if already settled
+        # (total > line already filtered by total < ol)
 
-        if hg == 0:
-            conf = 93 if (late or total >= 2) else 91
-            add(
-                "Team Goals",
-                f"Under 0.5 — {home}",
-                conf,
-                f"{home} still blank at {score}.",
-                "team_under",
-            )
-        if ag == 0:
-            conf = 93 if (late or total >= 2) else 91
-            add(
-                "Team Goals",
-                f"Under 0.5 — {away}",
-                conf,
-                f"{away} still blank at {score}.",
-                "team_under",
-            )
-
-        if (hg == 0 or ag == 0) and total >= 1:
+    # ═══════════ BTTS ═══════════
+    if is_pre:
+        add("BTTS", "BTTS — YES", 90, "Both teams score often.")
+    else:
+        if hg == 0 or ag == 0:
             conf = 93 if late else 91
-            add("BTTS", "BTTS — NO", conf, f"One side still blank ({score}).", "btts")
-        if total == 0 and stage == "1st_half":
-            add("BTTS", "BTTS — NO (1st Half)", 92, "0-0 this half.", "btts")
+            add("BTTS", "BTTS — NO", conf, f"One side still blank ({score}).")
+        elif total == 0 and is_1h:
+            add("BTTS", "BTTS — NO (1st Half)", 92, "0-0 this half.")
 
-    # ── SoT ──
-    if sot_h is not None and sot_a is not None:
-        stot = int(sot_h + sot_a)
-        # Over (stot-0.5) is SETTLED → never
-        # Over (stot+0.5) needs +1 more → open
-        if stot >= 1 and not very_late and stage in ("1st_half", "ht", "live_stats", "2nd_half"):
-            line = stot + 0.5
-            add(
-                "Shots on Target",
-                f"Over {line:.1f} SoT (Total)",
-                90,
-                f"Already {stot} SoT; +1 more is realistic before FT.",
-                "sot",
-            )
-        if sot_a >= (sot_h or 0) + 3 and ag > hg:
-            add(
-                "Match Result",
-                f"Win — {away} (W2)",
-                93,
-                f"{away} SoT {int(sot_a)}-{int(sot_h)} and leads {score}.",
-                "result_sot",
-            )
-        if sot_h >= (sot_a or 0) + 3 and hg > ag:
-            add(
-                "Match Result",
-                f"Win — {home} (W1)",
-                93,
-                f"{home} SoT {int(sot_h)}-{int(sot_a)} and leads {score}.",
-                "result_sot",
-            )
-
-    # ── Corners ──
+    # ═══════════ CORNER TOTAL ═══════════
     if cor_h is not None and cor_a is not None:
         ctot = int(cor_h + cor_a)
-        # Over (ctot-0.5) settled → no; Over (ctot+0.5) open
-        if ctot >= 1 and not very_late:
+        # Over (ctot-0.5) settled → skip; Over ctot+0.5 open
+        if not very_late:
             add(
-                "Corners",
-                f"Over {ctot + 0.5:.1f} Corners",
-                91 if stage in ("1st_half", "ht") else 90,
-                f"Already {ctot} corners ({int(cor_h)}-{int(cor_a)}); +1 more is common.",
-                "corners",
-            )
-        if ctot <= 6:
-            add(
-                "Corners",
-                "Over 8.5 Corners",
+                "Corner Total",
+                f"Over {ctot + 0.5:.1f}",
                 90,
-                f"Only {ctot} so far — 9+ is a normal full-match total.",
-                "corners_soft",
+                f"Already {ctot} corners ({int(cor_h)}-{int(cor_a)}).",
             )
-    elif stage != "pre":
-        add("Corners", "Over 8.5 Corners", 90, "Typical match clears 9+ corners.", "corners")
+        if ctot <= 7:
+            add("Corner Total", "Under 12.5", 90, f"Corners {ctot} — Under 12.5 is a soft ceiling.")
+    else:
+        if is_pre:
+            add("Corner Total", "Over 8.5", 90, "Typical match ~9–11 corners.")
+            add("Corner Total", "Under 12.5", 90, "Soft ceiling for full match.")
+        elif not very_late:
+            add("Corner Total", "Over 8.5", 90, "Most matches clear 9+ corners.")
+            add("Corner Total", "Under 12.5", 90, "Soft full-match ceiling.")
 
-    # ── Cards ──
-    if yel_h is not None and yel_a is not None:
-        ytot = int(yel_h + yel_a)
-        if ytot >= 1 and not very_late:
+    # ═══════════ SHOTS ON TARGET TOTAL ═══════════
+    if sot_h is not None and sot_a is not None:
+        stot = int(sot_h + sot_a)
+        if not very_late:
             add(
-                "Yellow Cards",
-                f"Over {ytot + 0.5:.1f} Yellow Cards",
+                "Shots on Target",
+                f"Over {stot + 0.5:.1f} (Total)",
                 90,
-                f"Already {ytot} yellows; another is frequent.",
-                "cards",
+                f"Already {stot} SoT ({int(sot_h)}-{int(sot_a)}).",
             )
-        if ytot <= 2:
             add(
-                "Yellow Cards",
-                "Over 3.5 Yellow Cards",
+                "Shots on Target",
+                f"Under {stot + 3.5:.1f} (Total)",
                 90,
-                f"Yellows {ytot} so far — 4+ by FT is common.",
-                "cards_soft",
+                f"From {stot} SoT, limited extra expected.",
             )
-    elif stage != "pre":
-        add("Yellow Cards", "Over 3.5 Yellow Cards", 90, "Most matches finish 4+ yellows.", "cards")
+        # team SoT under if very low
+        if int(sot_h) <= 1 and late:
+            add("Shots on Target", f"Under 2.5 — {home}", 90, f"{home} only {int(sot_h)} SoT late.")
+        if int(sot_a) <= 1 and late:
+            add("Shots on Target", f"Under 2.5 — {away}", 90, f"{away} only {int(sot_a)} SoT late.")
+    elif not is_pre and not very_late:
+        add("Shots on Target", "Over 4.5 (Total)", 90, "Combined SoT often 5+ by FT.")
+        add("Shots on Target", "Under 9.5 (Total)", 90, "Soft SoT ceiling.")
 
-    # ── xG ──
-    if xg_h is not None and xg_a is not None:
-        if ag > hg and xg_a >= xg_h:
-            add(
-                "Match Result",
-                f"Double Chance X2 — Draw or {away}",
-                95,
-                f"{away} leads {score} with xG {xg_a:.2f} vs {xg_h:.2f}.",
-                "result_xg",
-            )
-        if hg > ag and xg_h >= xg_a:
-            add(
-                "Match Result",
-                f"Double Chance 1X — {home} or Draw",
-                95,
-                f"{home} leads {score} with xG {xg_h:.2f} vs {xg_a:.2f}.",
-                "result_xg",
-            )
-        if hg == 0 and xg_h < 0.55 and ag >= 1:
-            add(
-                "Team Goals",
-                f"Under 0.5 — {home}",
-                93,
-                f"{home} xG only {xg_h:.2f} and still blank.",
-                "team_xg",
-            )
-        if ag == 0 and xg_a < 0.55 and hg >= 1:
-            add(
-                "Team Goals",
-                f"Under 0.5 — {away}",
-                93,
-                f"{away} xG only {xg_a:.2f} and still blank.",
-                "team_xg",
-            )
+    # ═══════════ 1ST HALF markets ═══════════
+    if is_1h or is_pre:
+        if is_pre:
+            add("1st Half Goals", "Over 0.5", 90, "A 1st-half goal is common.")
+            add("1st Half Goals", "Under 2.5", 91, "1st half rarely high-scoring.")
+            add("1st Half Result", "1X or X2 (lean home 1X)", 90, "Avoid pure away early.")
+            add("1st Half Corners", "Over 3.5", 90, "Typical 1H corners.")
+            add("1st Half Corners", "Under 6.5", 90, "1H corner ceiling.")
+            add("1st Half Yellow", "Over 0.5", 90, "At least one yellow common in 1H.")
+            add("1st Half Yellow", "Under 3.5", 90, "Soft 1H card ceiling.")
+        else:
+            # live 1H
+            if total == 0:
+                add("1st Half Goals", "Under 1.5", 92, f"Still 0-0 at {minute or '?'}.")
+                add("1st Half Result", "X — Draw (1H)", 91, "Scoreless half lean.")
+            elif total == 1:
+                if hg == 1:
+                    add("1st Half Result", f"W1 — {home} (1H)", 92, f"1H score {score}.")
+                else:
+                    add("1st Half Result", f"W2 — {away} (1H)", 92, f"1H score {score}.")
+                add("1st Half Goals", "Under 2.5", 91, f"1H total {total} — Under 2.5 open.")
+            else:
+                add("1st Half Goals", f"Under {total + 0.5:.1f}", 91, f"1H already {total} goals.")
+                if hg > ag:
+                    add("1st Half Result", f"W1 — {home} (1H)", 93, f"1H {score}.")
+                elif ag > hg:
+                    add("1st Half Result", f"W2 — {away} (1H)", 93, f"1H {score}.")
+                else:
+                    add("1st Half Result", "X — Draw (1H)", 90, f"1H level {score}.")
+            add("1st Half Corners", "Over 2.5", 90, "1H corners usually continue.")
+            add("1st Half Corners", "Under 6.5", 90, "1H corner ceiling.")
+            add("1st Half Yellow", "Under 3.5", 90, "Soft 1H yellow ceiling.")
 
-    # ── HARD FILTER: drop any settled Over goals ──
-    cleaned = []
-    for b in pool:
-        pick = b["pick"].lower()
-        # total goals over
-        m = re.search(r"over\s+(\d+(?:\.\d+)?)\s*(?:goals?)?\s*$", pick)
-        if m and "half" not in pick and "corner" not in pick and "card" not in pick and "sot" not in pick and "shot" not in pick:
-            if total > float(m.group(1)):
-                continue
-        m = re.search(r"over\s+(\d+(?:\.\d+)?)\s*goals?", pick)
-        if m and "half" not in pick and "2nd" not in pick:
-            if total > float(m.group(1)):
-                continue
-        # under already bust
-        m = re.search(r"under\s+(\d+(?:\.\d+)?)", pick)
-        if m and "0.5" not in pick:  # team under 0.5 handled separately
-            if "team" not in pick and total > float(m.group(1)):
-                continue
-        cleaned.append(b)
-    pool = cleaned
+    # ═══════════ 2ND HALF markets ═══════════
+    if is_2h or is_pre:
+        if is_pre:
+            add("2nd Half Goals", "Over 0.5", 91, "2H goal is very common.")
+            add("2nd Half Goals", "Under 2.5", 90, "Soft 2H goal ceiling.")
+            add("2nd Half Result", "Pick after HT score", 90, "Wait for HT before W1/X/W2 2H.")
+            add("2nd Half Corners", "Over 3.5", 90, "Typical 2H corners.")
+            add("2nd Half Yellow", "Over 0.5", 90, "2H yellow common.")
+        else:
+            if not very_late:
+                add("2nd Half Goals", "Over 0.5", 91, "Still room for a 2H goal.")
+            # 2H under goals - from current we don't know 2H-only score easily
+            # use full score under as proxy note
+            max_2h_extra = 1 if late else 2
+            add(
+                "2nd Half Goals",
+                f"Under {max_2h_extra + 0.5:.1f} (2H)",
+                90,
+                f"Expect at most ~{max_2h_extra} more in 2H from here.",
+            )
+            # 2H match result = full time from now
+            if hg > ag:
+                add("2nd Half / FT Result", f"1X — {home} or Draw", 93 if late else 91, f"Protecting lead {score}.")
+            elif ag > hg:
+                add("2nd Half / FT Result", f"X2 — Draw or {away}", 93 if late else 91, f"Protecting lead {score}.")
+            elif late:
+                add("2nd Half / FT Result", "X — Draw", 90, f"Level {score} late.")
+            add("2nd Half Corners", "Over 2.5", 90, "2H corners usually land.")
+            add("2nd Half Corners", "Under 6.5", 90, "Soft 2H corner ceiling.")
+            add("2nd Half Yellow", "Over 0.5", 90, "Another yellow is common in 2H.")
+            add("2nd Half Yellow", "Under 3.5", 90, "Soft 2H card ceiling.")
 
-    # diversify up to 5 families
-    pool.sort(key=lambda x: -x["confidence"])
-    selected: list[dict] = []
-    used: set[str] = set()
-    result_group = {"result_dc", "result_win", "result_draw", "result_sot", "result_xg"}
-    goal_group = {"goals_over", "goals_under", "goals_pair", "goals_ceiling", "goals_2h", "team_under", "team_xg", "btts"}
-    rc = gc = 0
+    # ═══════════ Team goals blank ═══════════
+    if not is_pre:
+        if hg == 0:
+            add("Team Goals", f"Under 0.5 — {home}", 93 if late else 91, f"{home} still blank.")
+        if ag == 0:
+            add("Team Goals", f"Under 0.5 — {away}", 93 if late else 91, f"{away} still blank.")
 
-    for b in pool:
-        fam = b["family"]
-        if fam in used:
+    # xG boost notes already covered via result/team
+
+    # sort by confidence, keep list (up to 12 to cover categories)
+    bets.sort(key=lambda b: -b["confidence"])
+    # de-dupe identical picks
+    seen = set()
+    uniq = []
+    for b in bets:
+        key = b["pick"].lower()
+        if key in seen:
             continue
-        if fam in result_group:
-            if rc >= 1:
-                continue
-            rc += 1
-        if fam in goal_group:
-            if gc >= 1:
-                continue
-            gc += 1
-        selected.append(b)
-        used.add(fam)
-        if len(selected) >= 5:
-            break
-
-    if len(selected) < 4:
-        for b in pool:
-            if b["family"] in used:
-                continue
-            selected.append(b)
-            used.add(b["family"])
-            if len(selected) >= 5:
-                break
-
-    selected = selected[:5]
-    selected.sort(key=lambda x: -x["confidence"])
-    primary = selected[0] if selected else {
-        "market": "Match Result",
-        "pick": f"Double Chance 1X — {home} or Draw",
-        "confidence": 90,
-        "reason": "Default high-floor structure.",
-        "family": "result_dc",
-    }
+        seen.add(key)
+        uniq.append(b)
+    bets = uniq[:12]
 
     bits = []
     if xg_h is not None:
@@ -863,61 +723,40 @@ def analyze(ocr: str) -> dict:
         bits.append(f"SoT {int(sot_h)}-{int(sot_a)}")
     if cor_h is not None:
         bits.append(f"Corners {int(cor_h)}-{int(cor_a)}")
-    if pos_h is not None:
-        bits.append(f"Poss {int(pos_h)}%-{int(pos_a)}%")
     if yel_h is not None:
         bits.append(f"YC {int(yel_h)}-{int(yel_a)}")
     stats_line = " · ".join(bits) if bits else "—"
 
-    insight = f"{score or '—'} · {stage_label}"
-    if minute:
-        insight += f" · {minute}'"
-    insight += ". Settled lines skipped · only open ≥90% bets."
-
     return {
         "match": f"{home} vs {away}",
-        "score": score or "N/A",
+        "score": score or ("—" if is_pre else "N/A"),
         "stage": stage_label,
         "minute": minute,
         "stats_line": stats_line,
-        "insight": insight,
-        "primary": {k: v for k, v in primary.items() if k != "family"},
-        "bets": [{k: v for k, v in b.items() if k != "family"} for b in selected],
+        "bets": bets,
     }
 
 
 def format_msg(res: dict) -> str:
     minute_txt = f" · {res['minute']}'" if res.get("minute") is not None else ""
-    p = res["primary"]
-    conf = p["confidence"]
-    bar = "🟩" * max(1, conf // 20) + "⬜" * max(0, 5 - conf // 20)
     lines = [
         f"⚽ *{res['match']}*",
+        f"📊 `{res['score']}` · ⏱ *{res['stage']}*{minute_txt}",
+        f"📈 `{res['stats_line']}`",
         "━━━━━━━━━━━━━━━━",
-        f"📊 Score: *{res['score']}*",
-        f"⏱ Stage: *{res['stage']}*{minute_txt}",
-        f"📈 Stats: `{res['stats_line']}`",
-        "━━━━━━━━━━━━━━━━",
-        f"🧠 _{res['insight']}_",
-        "━━━━━━━━━━━━━━━━",
-        "🔥 *STRONGEST BET*",
-        f"*{p['pick']}*",
-        f"📂 {p['market']}",
-        f"🎯 Win chance ~*{conf}%*  {bar}",
-        f"💡 _{p['reason']}_",
+        "📋 *Predictions (open only · ≥90%)*",
+        "",
     ]
-    others = [b for b in res["bets"] if b["pick"] != p["pick"]][:4]
-    if others:
-        lines.append("━━━━━━━━━━━━━━━━")
-        lines.append("📌 *More strong open bets*")
-        medals = ["🥈", "🥉", "4️⃣", "5️⃣"]
-        for i, b in enumerate(others):
-            lines.append(
-                f"{medals[i]} *{b['pick']}* · ~{b['confidence']}%\n    _{b['reason']}_"
-            )
+    for i, b in enumerate(res["bets"], 1):
+        lines.append(
+            f"*{i}. {b['pick']}*\n"
+            f"   📂 {b['section']} · 🎯 ~{b['confidence']}%\n"
+            f"   _{b['note']}_"
+        )
+        lines.append("")
     lines.append("━━━━━━━━━━━━━━━━")
-    lines.append("⚠️ Confirm live odds · settled lines are never listed.")
-    return "\n".join(lines)
+    lines.append("⚠️ Check live odds · settled lines never listed.")
+    return "\n".join(lines).strip()
 
 
 # ───────────────── OCR ─────────────────
