@@ -171,7 +171,9 @@ TEXT = {
 
 
 def tr(uid: int, key: str, **kw) -> str:
-    return TEXT[LANG.get(uid, DEFAULT_LANG)][key].format(**kw)
+    lang = LANG.get(uid, DEFAULT_LANG)
+    tpl = TEXT.get(lang, TEXT["en"]).get(key) or TEXT["en"][key]
+    return tpl.format(**kw)
 
 
 # ───────────────── ACCESS DB ─────────────────
@@ -244,12 +246,14 @@ async def require_access(update: Update) -> bool:
 # ───────────────── OCR HELPERS ─────────────────
 
 
-def _clean(s: str) -> str:
-    return re.sub(r"\s+", " ", s).strip(" -:|/\\=+")
+def _clean(s: str | None) -> str:
+    if not s:
+        return ""
+    return re.sub(r"\s+", " ", str(s)).strip(" -:|/\\=+")
 
 
 def _match_known_teams(ocr: str) -> list[str]:
-    lower = ocr.lower()
+    lower = (ocr or "").lower()
     hits: list[tuple[int, int, int, str]] = []
     for name, pats in TEAM_ALIASES:
         for pat in pats:
@@ -285,7 +289,7 @@ def _match_known_teams(ocr: str) -> list[str]:
 
 
 def _extract_score(ocr: str) -> str | None:
-    stripped = re.sub(r"(?:1st|2nd|first|second)\s*half\s*\([^)]*\)", " ", ocr, flags=re.I)
+    stripped = re.sub(r"(?:1st|2nd|first|second)\s*half\s*\([^)]*\)", " ", ocr or "", flags=re.I)
     stripped = re.sub(r"\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b", " ", stripped, flags=re.I)
     stripped = re.sub(r"(?:Match|Stage|Best Bet|Win rate|Expected goals)[^\n]*", " ", stripped, flags=re.I)
 
@@ -331,7 +335,7 @@ def _extract_teams(ocr: str) -> tuple[str, str]:
         left, right = _clean(m.group(1)), _clean(m.group(2))
         lk = _match_known_teams(left)
         rk = _match_known_teams(right)
-        return (lk[0] if lk else left), (rk[0] if rk else right)
+        return (lk[0] if lk else left) or "Home Team", (rk[0] if rk else right) or "Away Team"
     m = re.search(
         r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,35}?)\s+(\d)\s*[-–:]\s*(\d)\s+([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.'-]{2,35})",
         ocr,
@@ -340,21 +344,21 @@ def _extract_teams(ocr: str) -> tuple[str, str]:
         left, right = _clean(m.group(1)), _clean(m.group(4))
         lk = _match_known_teams(left)
         rk = _match_known_teams(right)
-        return (lk[0] if lk else left), (rk[0] if rk else right)
+        return (lk[0] if lk else left) or "Home Team", (rk[0] if rk else right) or "Away Team"
     m = re.search(
         r"(Al[\s-]?[A-Za-z'’-]{3,20})\s+(?:vs\.?|VS)\s+(Al[\s-]?[A-Za-z'’-]{3,20})",
         ocr,
         re.I,
     )
     if m:
-        return _clean(m.group(1)), _clean(m.group(2))
+        return _clean(m.group(1)) or "Home Team", _clean(m.group(2)) or "Away Team"
     if known:
         return known[0], "Away Team"
     return "Home Team", "Away Team"
 
 
 def _detect_stage(ocr: str) -> str:
-    low = ocr.lower()
+    low = (ocr or "").lower()
     if re.search(r"time\s*elapsed", low):
         m = re.search(r"time\s*elapsed[:\s]*(\d{1,3})", ocr, re.I)
         if m:
@@ -378,7 +382,7 @@ def _detect_stage(ocr: str) -> str:
 
 
 def _extract_minute(ocr: str) -> int | None:
-    m = re.search(r"time\s*elapsed[:\s]*(\d{1,3})", ocr, re.I)
+    m = re.search(r"time\s*elapsed[:\s]*(\d{1,3})", ocr or "", re.I)
     if m:
         v = int(m.group(1))
         if 1 <= v <= 120:
@@ -387,6 +391,8 @@ def _extract_minute(ocr: str) -> int | None:
 
 
 def _stat_pair(ocr: str, label_pat: str) -> tuple[float | None, float | None]:
+    if not ocr:
+        return None, None
     for pat in (
         rf"(\d+(?:[.,]\d+)?)\s*%?\s*{label_pat}\s*(\d+(?:[.,]\d+)?)\s*%?",
         rf"(\d+(?:[.,]\d+)?)\s+{label_pat}\s+(\d+(?:[.,]\d+)?)",
@@ -394,14 +400,18 @@ def _stat_pair(ocr: str, label_pat: str) -> tuple[float | None, float | None]:
         m = re.search(pat, ocr, re.I | re.S)
         if m:
             try:
-                return float(m.group(1).replace(",", ".")), float(m.group(2).replace(",", "."))
+                h_s = m.group(1)
+                a_s = m.group(2)
+                if h_s is None or a_s is None:
+                    continue
+                return float(h_s.replace(",", ".")), float(a_s.replace(",", "."))
             except ValueError:
                 pass
     return None, None
 
 
-def extract_stats(ocr: str) -> dict[str, Any]:
-    stats: dict[str, Any] = {}
+def extract_stats(ocr: str) -> dict[str, tuple[float, float]]:
+    stats: dict[str, tuple[float, float]] = {}
     pairs = {
         "xg": r"expected\s*goals|xG\b",
         "possession": r"possession",
@@ -414,7 +424,7 @@ def extract_stats(ocr: str) -> dict[str, Any]:
     for key, pat in pairs.items():
         h, a = _stat_pair(ocr, pat)
         if h is not None and a is not None:
-            stats[key] = (h, a)
+            stats[key] = (float(h), float(a))
     return stats
 
 
@@ -422,6 +432,7 @@ def extract_stats(ocr: str) -> dict[str, Any]:
 
 
 def analyze(ocr: str) -> dict:
+    ocr = ocr or ""
     score = _extract_score(ocr)
     home, away = _extract_teams(ocr)
     stage = _detect_stage(ocr)
@@ -442,15 +453,19 @@ def analyze(ocr: str) -> dict:
         "live_stats": "Live (stats)",
     }.get(stage, stage)
 
-    cor_h, cor_a = stats.get("corners", (None, None))
-    sot_h, sot_a = stats.get("sot", (None, None))
-    xg_h, xg_a = stats.get("xg", (None, None))
-    yel_h, yel_a = stats.get("yellow", (None, None))
+    cor_pair = stats.get("corners")
+    sot_pair = stats.get("sot")
+    xg_pair = stats.get("xg")
+    yel_pair = stats.get("yellow")
+
+    cor_h, cor_a = cor_pair if cor_pair else (None, None)
+    sot_h, sot_a = sot_pair if sot_pair else (None, None)
+    xg_h, xg_a = xg_pair if xg_pair else (None, None)
+    yel_h, yel_a = yel_pair if yel_pair else (None, None)
 
     is_pre = stage == "pre"
     late = (minute or 0) >= 75
 
-    # Match Result (W1 / X / W2)
     if is_pre:
         ft_res = f"1X ({home} / Draw)"
     elif hg > ag:
@@ -460,7 +475,6 @@ def analyze(ocr: str) -> dict:
     else:
         ft_res = "X (Draw)" if late else f"1X ({home} / Draw)"
 
-    # Goal Total (Over/Under + ceiling)
     if is_pre:
         goal_total = "Over 1.5 | Max Under 3.5"
     else:
@@ -471,14 +485,12 @@ def analyze(ocr: str) -> dict:
             else f"Over {total + 0.5:.1f} / Under {ceiling:.1f}"
         )
 
-    # Corner Total
     if cor_h is not None and cor_a is not None:
         ct = int(cor_h + cor_a)
         corner_total = f"Over {ct + 0.5:.1f} / Under {max(12.5, ct + 3.5):.1f}"
     else:
         corner_total = "Over 8.5 / Under 12.5"
 
-    # BTTS
     if is_pre:
         btts = "YES (lean)"
     elif hg > 0 and ag > 0:
@@ -486,19 +498,16 @@ def analyze(ocr: str) -> dict:
     else:
         btts = "NO" if late else "YES / NO (check odds)"
 
-    # 1st Half
     h1_goal = "Under 1.5" if total == 0 else f"Under {min(3.5, total + 1.5):.1f}"
     h1_corner = "Over 3.5 / Under 6.5"
     h1_res = "1X" if hg >= ag else "X2"
     h1_yc = "Under 3.5"
 
-    # 2nd Half
     h2_res = ft_res
     h2_corner = "Over 2.5 / Under 6.5"
     h2_yc = "Under 3.5"
     h2_goal = "Under 1.5" if late else "Over 0.5 / Under 2.5"
 
-    # Shots on Target (Total 1 / Total 2 - Over/Under)
     if sot_h is not None and sot_a is not None:
         t1_line = f"Over {max(1.5, sot_h - 0.5):.1f}" if sot_h >= 2 else "Under 3.5"
         t2_line = f"Over {max(1.5, sot_a - 0.5):.1f}" if sot_a >= 2 else "Under 3.5"
@@ -526,13 +535,13 @@ def analyze(ocr: str) -> dict:
     ]
 
     bits = []
-    if xg_h is not None:
+    if xg_h is not None and xg_a is not None:
         bits.append(f"xG {xg_h:.2f}-{xg_a:.2f}")
-    if sot_h is not None:
+    if sot_h is not None and sot_a is not None:
         bits.append(f"SoT {int(sot_h)}-{int(sot_a)}")
-    if cor_h is not None:
+    if cor_h is not None and cor_a is not None:
         bits.append(f"Corners {int(cor_h)}-{int(cor_a)}")
-    if yel_h is not None:
+    if yel_h is not None and yel_a is not None:
         bits.append(f"YC {int(yel_h)}-{int(yel_a)}")
 
     return {
@@ -553,7 +562,7 @@ def format_msg(res: dict) -> str:
         f"📈 `{res['stats_line']}`",
         "━━━━━━━━━━━━━━━━",
     ]
-    for i, (label, val) in enumerate(res["items"], 1):
+    for i, (label, val) in enumerate(res.get("items") or [], 1):
         lines.append(f"{i}. *{label}:* `{val}`")
     lines.append("━━━━━━━━━━━━━━━━")
     lines.append("⚠️ هێڵی کراوە و سنووری گۆڵی خەمڵێنراون؛ ئۆد بپشکنە.")
@@ -564,7 +573,8 @@ def format_msg(res: dict) -> str:
 
 
 def _ocr_once(img: Image.Image) -> str:
-    return pytesseract.image_to_string(img, lang="eng", config="--oem 1 --psm 6", timeout=25)
+    out = pytesseract.image_to_string(img, lang="eng", config="--oem 1 --psm 6", timeout=25)
+    return out if isinstance(out, str) else ""
 
 
 def run_ocr(path: str) -> str:
@@ -601,7 +611,7 @@ def run_ocr(path: str) -> str:
                 t = _ocr_once(up)
             except Exception:
                 continue
-            t = re.sub(r"\n{3,}", "\n\n", t).strip()
+            t = re.sub(r"\n{3,}", "\n\n", t or "").strip()
             if len(t) < 8:
                 continue
             key = t[:90]
@@ -720,7 +730,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status.edit_text(tr(uid, "empty"))
             return
 
-        if not ocr or len(ocr) < 8:
+        if not ocr or len(ocr.strip()) < 8:
             await status.edit_text(tr(uid, "empty"))
             return
 
