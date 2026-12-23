@@ -19,6 +19,29 @@ CUSTOM_GLOSSARY = {
     "bitch": "خوێڕی",
 }
 
+# لیستی ناوی کەسەکان (دەتوانیت ناوی زیاتر زیاد بکەیت بە کوردی یان ئینگلیزی)
+PERSON_NAMES = {
+    "shwan",
+    "شوان",
+    "ali",
+    "عەلی",
+    "sara",
+    "سارا",
+    "ahmad",
+    "ئەحمەد",
+    "zana",
+    "زانا",
+    "karwan",
+    "کاروان",
+    "alan",
+    "ئالان",
+    "hemn",
+    "هێمن",
+}
+
+# هێما قەدەغەکراوەکان لەناو ڕستەدا
+FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
+
 
 @dataclass
 class SubtitleBlock:
@@ -68,11 +91,44 @@ def compose_srt(blocks: list[SubtitleBlock]) -> str:
 
 def apply_glossary(text: str) -> str:
     result = text
-    # درێژترین وشەکان سەرەتا دەگۆڕدرێن تا motherfucker تێک نەچێت
     for eng_word in sorted(CUSTOM_GLOSSARY.keys(), key=len, reverse=True):
         ku_word = CUSTOM_GLOSSARY[eng_word]
         result = re.sub(rf"\b{re.escape(eng_word)}\b", ku_word, result, flags=re.IGNORECASE)
     return result
+
+
+def wrap_person_names(text: str) -> str:
+    """خستنە ناو دوو کەوانەی “...” بۆ ناوی کەسەکان بەبێ دووبارەکردنەوە"""
+    if not PERSON_NAMES:
+        return text
+
+    names_sorted = sorted(PERSON_NAMES, key=len, reverse=True)
+    names_pattern = "|".join(re.escape(n) for n in names_sorted)
+
+    # ئەگەر پێشتر لەناو “...” یان "..." بوو دەستی لێ نادات
+    pattern = re.compile(rf'(?<!“)(?<!")(?<!\w)({names_pattern})(?!\w)(?!")(?!”)', re.IGNORECASE)
+
+    def repl(match: re.Match) -> str:
+        matched = match.group(1)
+        # ئەگەر ناوەکە بە ئینگلیزی بوو و هاوتای کوردی هەبوو دەتوانیت لێرە ڕێکی بخەیت
+        return f"“{matched}”"
+
+    return pattern.sub(repl, text)
+
+
+def polish_sorani_text(text: str) -> str:
+    """پاککردنەوەی هێماکان و جوانکردنی ڕستە کوردییەکان"""
+    # سڕینەوەی هێما داواکراوەکان
+    cleaned = FORBIDDEN_PUNCT_PATTERN.sub(" ", text)
+    # لابردنی کەوانە لاتینییە زیادەکان ئەگەر هەبوون
+    cleaned = cleaned.replace('"', "").replace("'", "")
+    # ڕێکخستنی بۆشاییەکان
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    # خستنە ناو کەوانەی “...” بۆ ناوی کەسەکان
+    cleaned = wrap_person_names(cleaned)
+    # ڕێکخستنەوەی بۆشایی دوای “...” ئەگەر پێویست بوو
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
 
 
 def translate_google_free(text: str, source_lang: str = "auto", target_lang: str = "ckb") -> str | None:
@@ -118,9 +174,9 @@ def translate_line_no_ai(line: str) -> str:
     if not clean_line:
         return ""
 
-    # ئەگەر دێڕەکە پێشتر کوردی بوو، تەنها فەرهەنگی پێ جێبەجێ بکە
     if re.search(r"[\u0600-\u06FF]", clean_line):
-        return apply_glossary(clean_line)
+        with_glossary = apply_glossary(clean_line)
+        return polish_sorani_text(with_glossary)
 
     translated = translate_google_free(clean_line, source_lang="auto", target_lang="ckb")
     if not translated:
@@ -130,7 +186,7 @@ def translate_line_no_ai(line: str) -> str:
     else:
         translated = apply_glossary(translated)
 
-    return translated
+    return polish_sorani_text(translated)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
