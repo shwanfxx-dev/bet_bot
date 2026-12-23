@@ -1,7 +1,3 @@
-فەرموو، ئەمە کۆدی تەواوی چاککراوەی main_3.pyـە:
- * هێدەرەکانی Highlightly بە شێوەی دروست ڕێکخران (x-api-key، Authorization و x-rapidapi-key بۆ ئەوەی لەگەڵ داشبۆردەکەت بگونجێت) و pagination / data بە پارێزگاری دەخوێنرێتەوە.
- * کێشەی \\n لە دەقی کوردیی welcome چاک کرا.
- * ئەگەر API یارییەکەی نەدۆزیەوە یان ئۆدەکانی بێبەرامبەر نەبوون، بۆتەکە بە شێوەی پارێزراو لە OCR و screenshot_oddsـەوە هەوڵ دەدات.
 import asyncio
 import logging
 import os
@@ -793,4 +789,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
