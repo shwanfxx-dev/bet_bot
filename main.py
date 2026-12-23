@@ -2,23 +2,19 @@ import json
 import os
 import re
 import tempfile
-import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
-GEMINI_API_KEY = os.getenv(
-    "GEMINI_API_KEY",
-    "AQ.Ab8RN6JbhLH7uVwxnnZ2L13WlaOGcES0xsr9OMoIJcJDoytAVA",
-)
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 CUSTOM_GLOSSARY = {
-    "fuck": "نەفرەت",
-    "fucking": "بە نەفرەت",
     "motherfucker": "بە نەفرەت بیت",
+    "motherfuckers": "بە نەفرەت بن",
+    "fucking": "بە نەفرەت",
+    "fuck": "نەفرەت",
     "shit": "پووچەڵ",
     "bitch": "خوێڕی",
 }
@@ -70,90 +66,71 @@ def compose_srt(blocks: list[SubtitleBlock]) -> str:
     return "\n\n".join(out) + ("\n" if out else "")
 
 
-def apply_pre_glossary(text: str) -> str:
+def apply_glossary(text: str) -> str:
     result = text
-    for eng_word, ku_word in CUSTOM_GLOSSARY.items():
+    # درێژترین وشەکان سەرەتا دەگۆڕدرێن تا motherfucker تێک نەچێت
+    for eng_word in sorted(CUSTOM_GLOSSARY.keys(), key=len, reverse=True):
+        ku_word = CUSTOM_GLOSSARY[eng_word]
         result = re.sub(rf"\b{re.escape(eng_word)}\b", ku_word, result, flags=re.IGNORECASE)
     return result
 
 
-def call_gemini_generate_content(prompt: str) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-    payload = {
-        "system_instruction": {
-            "parts": [{"text": "You translate SRT movie subtitles into natural Sorani Kurdish."}]
-        },
-        "contents": [
-            {"role": "user", "parts": [{"text": prompt}]}
-        ],
-        "generationConfig": {"temperature": 0.3},
-    }
-
-    data = json.dumps(payload).encode("utf-8")
-
-    # سەرەتا بە Authorization Bearer تاقی دەکاتەوە (بۆ auth keys وەک AQ....)
-    headers_list = [
-        {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {GEMINI_API_KEY}",
-        },
-        {
-            "Content-Type": "application/json",
-            "x-goog-api-key": GEMINI_API_KEY,
-        },
-    ]
-
-    last_error = None
-    for headers in headers_list:
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-                candidates = body.get("candidates") or []
-                if candidates:
-                    parts = (candidates[0].get("content") or {}).get("parts") or []
-                    return "".join(p.get("text", "") for p in parts).strip()
-                return ""
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")
-            last_error = RuntimeError(f"Gemini HTTP {e.code}: {err_body}")
-            if e.code not in (401, 403):
-                raise last_error
-        except Exception as e:
-            last_error = e
-
-    raise last_error or RuntimeError("Gemini request failed")
+def translate_google_free(text: str, source_lang: str = "auto", target_lang: str = "ckb") -> str | None:
+    params = urllib.parse.urlencode({
+        "client": "gtx",
+        "sl": source_lang,
+        "tl": target_lang,
+        "dt": "t",
+        "q": text,
+    })
+    url = f"https://translate.googleapis.com/translate_a/single?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, list) and data and isinstance(data[0], list):
+                return "".join(part[0] for part in data[0] if part and part[0]).strip()
+    except Exception:
+        return None
+    return None
 
 
-def translate_batch_to_sorani(lines: list[str]) -> list[str]:
-    glossary_text = "\n".join(f'- "{k}" => "{v}"' for k, v in CUSTOM_GLOSSARY.items())
+def translate_mymemory_free(text: str, target_lang: str = "ckb-IQ") -> str | None:
+    params = urllib.parse.urlencode({
+        "q": text,
+        "langpair": f"en|{target_lang}",
+    })
+    url = f"https://api.mymemory.translated.net/get?{params}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            translated = (data.get("responseData") or {}).get("translatedText")
+            if translated:
+                return translated.strip()
+    except Exception:
+        return None
+    return None
 
-    prompt = (
-        "You are a professional movie subtitle translator into natural, idiomatic Central Kurdish (Sorani).\n"
-        "Translate each numbered subtitle line below into Sorani Kurdish.\n\n"
-        "Rules:\n"
-        "1. Keep the exact number of lines and order.\n"
-        "2. Keep tone natural for cinema/TV (not literal/robotic).\n"
-        "3. Follow this custom glossary strictly whenever applicable:\n"
-        f"{glossary_text}\n"
-        "4. Do NOT add timestamps, explanations, or extra quotes.\n"
-        "5. Return ONLY one translation per line in the format: INDEX|||TRANSLATION\n\n"
-        "Lines:\n"
-        + "\n".join(f"{i}|||{line}" for i, line in enumerate(lines))
-    )
 
-    output_text = call_gemini_generate_content(prompt)
-    translated_map: dict[int, str] = {}
+def translate_line_no_ai(line: str) -> str:
+    clean_line = " ".join(line.splitlines()).strip()
+    if not clean_line:
+        return ""
 
-    for raw_line in output_text.splitlines():
-        if "|||" in raw_line:
-            idx_str, trans = raw_line.split("|||", 1)
-            try:
-                translated_map[int(idx_str.strip())] = trans.strip()
-            except ValueError:
-                continue
+    # ئەگەر دێڕەکە پێشتر کوردی بوو، تەنها فەرهەنگی پێ جێبەجێ بکە
+    if re.search(r"[\u0600-\u06FF]", clean_line):
+        return apply_glossary(clean_line)
 
-    return [translated_map.get(i, lines[i]) for i in range(len(lines))]
+    translated = translate_google_free(clean_line, source_lang="auto", target_lang="ckb")
+    if not translated:
+        translated = translate_mymemory_free(clean_line, target_lang="ckb-IQ")
+    if not translated:
+        translated = apply_glossary(clean_line)
+    else:
+        translated = apply_glossary(translated)
+
+    return translated
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -168,7 +145,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file to Sorani Kurdish...")
+    status_msg = await update.message.reply_text("Translating your .srt file (no AI API)...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -185,14 +162,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
                 return
 
-            batch_size = 25
-            for start_idx in range(0, len(subtitles), batch_size):
-                batch = subtitles[start_idx : start_idx + batch_size]
-                prepared = [apply_pre_glossary(sub.content.replace("\n", " ")) for sub in batch]
-                translated = translate_batch_to_sorani(prepared)
-
-                for sub, ku_text in zip(batch, translated):
-                    sub.content = ku_text
+            for sub in subtitles:
+                sub.content = translate_line_no_ai(sub.content)
 
             srt_output = compose_srt(subtitles)
             with open(output_path, "w", encoding="utf-8") as f:
@@ -202,7 +173,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_document(
                     document=f,
                     filename=f"sorani_{doc.file_name}",
-                    caption="Done! Here is your Sorani Kurdish .srt file.",
+                    caption="Done! Translated without AI API.",
                 )
 
         try:
@@ -223,7 +194,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running with Gemini (urllib)...")
+    print("Bot is running (no AI API mode)...")
     app.run_polling()
 
 
