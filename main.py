@@ -38,7 +38,7 @@ BOT_TOKEN = os.getenv(
 
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "6434238864"))
 DB_PATH = os.getenv("DB_PATH", "football_ai.db")
-DEFAULT_LANG = "ku"
+DEFAULT_LANG = "en"
 
 API_KEY = os.getenv("HIGHLIGHTLY_API_KEY", "cf6c255b-ea4c-440b-ae6d-e4b16dcbd725").strip()
 API_URL = os.getenv("HIGHLIGHTLY_API_URL", "https://soccer.highlightly.net").rstrip("/")
@@ -138,55 +138,61 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 TEXT = {
     "en": {
         "welcome": (
-            "⚽ *Football AI*\n\n"
-            "Send a *match screenshot* (names, score, stats, or odds).\n"
-            "I fetch API data first, then pick BEST BET with odds in 1.31–1.51.\n"
-            "Or type: /bet Arsenal - Chelsea\n\n"
-            "Language: /lang en · /lang ku"
+            "╭──────────────────────╮\n"
+            "│   ⚽ *FOOTBALL AI*     │\n"
+            "╰──────────────────────╯\n\n"
+            "Send a *match screenshot* (teams, score, stats, or odds).\n"
+            "I fetch *API data first*, then analyze and pick the *BEST BET* "
+            "with odds strictly in *1.31–1.51*.\n\n"
+            "• Command: `/bet Arsenal - Chelsea`\n"
+            "• Language: `/lang en` · `/lang ku`"
         ),
-        "btn_send": "📷 Send match screenshot",
-        "hint": "Send the match card or statistics screenshot now.",
-        "fetching": "📡 Fetching data from API…",
-        "analyzing": "🧠 Analyzing match…",
-        "empty": "❌ Could not read the image. Send a clearer screenshot.",
-        "ocr_missing": "📷 Install: `pip install --user pytesseract pillow` + `tesseract-ocr`",
-        "lang": "✅ English",
-        "unknown_lang": "Use: /lang en or /lang ku",
-        "help": "Send a screenshot → API fetch + analysis.\nAdmin: /admin add USER_ID · /admin del USER_ID · /admin list",
-        "denied": "🚫 You are not allowed to use this bot.\nAsk the admin to whitelist your Telegram ID.",
+        "btn_send": "📷 Send Match Screenshot",
+        "hint": "Send the match card, statistics, or odds screenshot now.",
+        "fetching": "📡 Fetching live match data from API…",
+        "analyzing": "🧠 Analyzing stats & markets…",
+        "empty": "❌ Could not read the image. Please send a clearer screenshot.",
+        "ocr_missing": "📷 Install OCR: `pip install --user pytesseract pillow` + `tesseract-ocr`",
+        "lang": "✅ Language set to English.",
+        "unknown_lang": "Use: `/lang en` or `/lang ku`",
+        "help": (
+            "⚽ *Football AI Help*\n"
+            "• Send a photo → API fetch + card analysis\n"
+            "• `/bet Home - Away` → Manual analysis\n"
+            "• Admin: `/admin add ID` · `/admin del ID` · `/admin list`"
+        ),
+        "denied": "🚫 Access denied. Ask the admin to whitelist your Telegram ID.",
         "admin_only": "⛔ Admin only.",
         "admin_usage": "*Admin commands*\n`/admin add USER_ID`\n`/admin del USER_ID`\n`/admin list`",
         "admin_added": "✅ Allowed: `{id}`",
         "admin_removed": "✅ Removed: `{id}`",
         "admin_list": "👥 *Allowlist*\n{items}",
-        "admin_empty": "Allowlist empty (only admin).",
+        "admin_empty": "Allowlist empty (admin only).",
         "admin_bad_id": "Invalid ID. Example: `/admin add 123456789`",
     },
     "ku": {
         "welcome": (
             "⚽ *Football AI*\n\n"
-            "وێنەی *یاری* بنێرە (تەنها ناوی تیمەکان، نمرە، ئامار یان ئۆد).\n"
-            "سەرەتا زانیاری لە API وەردەگرم، دواتر باشترین BET بە ئۆدی 1.31–1.51 هەڵدەبژێرم.\n"
-            "یان بنووسە: /bet Arsenal - Chelsea\n\n"
-            "زمان: /lang en · /lang ku"
+            "وێنەی یاری بنێرە؛ سەرەتا لە API وەردەگرم و دواتر شیکاری دەکەم.\n"
+            "بۆ ئینگلیزی: `/lang en`"
         ),
-        "btn_send": "📷 وێنەی یاری بنێرە",
-        "hint": "ئێستا وێنەی یاری بنێرە.",
-        "fetching": "📡 وەرگرتنی زانیاری لە API…",
-        "analyzing": "🧠 شیکاری (Analyzing) دەکرێت…",
-        "empty": "❌ وێنەکە نەخوێندرایەوە. دووبارە بنێرە.",
-        "ocr_missing": "📷 OCR دامەزرێنە: pytesseract + pillow + tesseract-ocr",
+        "btn_send": "📷 Send Match Screenshot",
+        "hint": "Send the match screenshot now.",
+        "fetching": "📡 Fetching live match data from API…",
+        "analyzing": "🧠 Analyzing stats & markets…",
+        "empty": "❌ Could not read the image.",
+        "ocr_missing": "📷 Install OCR dependencies.",
         "lang": "✅ کوردی",
-        "unknown_lang": "/lang en یان /lang ku",
-        "help": "وێنە بنێرە → وەرگرتنی API + شیکاری.\nئەدمین: /admin add ID · /admin del ID · /admin list",
-        "denied": "🚫 تۆ ڕێگەپێنەدراویت.\nداوا لە ئەدمین بکە IDـەکەت زیاد بکات.",
-        "admin_only": "⛔ تەنها ئەدمین.",
-        "admin_usage": "*فەرمانی ئەدمین*\n`/admin add USER_ID`\n`/admin del USER_ID`\n`/admin list`",
-        "admin_added": "✅ زیادکرا: `{id}`",
-        "admin_removed": "✅ لابرا: `{id}`",
-        "admin_list": "👥 *لیست*\n{items}",
-        "admin_empty": "لیست بەتاڵە (تەنها ئەدمین).",
-        "admin_bad_id": "ID هەڵەیە. نموونە: `/admin add 123456789`",
+        "unknown_lang": "Use: `/lang en` or `/lang ku`",
+        "help": "Send a photo or use `/bet Home - Away`.",
+        "denied": "🚫 Access denied.",
+        "admin_only": "⛔ Admin only.",
+        "admin_usage": "`/admin add ID` · `/admin del ID` · `/admin list`",
+        "admin_added": "✅ Added: `{id}`",
+        "admin_removed": "✅ Removed: `{id}`",
+        "admin_list": "{items}",
+        "admin_empty": "Empty.",
+        "admin_bad_id": "Invalid ID.",
     },
 }
 
@@ -249,6 +255,14 @@ async def require_access(update: Update) -> bool:
     if msg:
         await msg.reply_text(tr(user.id, "denied"))
     return False
+
+
+async def safe_edit(status_msg, text: str) -> None:
+    try:
+        await status_msg.edit_text(text, parse_mode="Markdown")
+    except Exception:
+        plain = re.sub(r"[*_`]", "", text)
+        await status_msg.edit_text(plain)
 
 
 def _clean(s: str | None) -> str:
@@ -454,16 +468,13 @@ async def get_bookmakers(match_id: Any) -> list:
 
 
 async def fetch_match_details(match_id: Any) -> dict[str, Any]:
-    """Step 1: Collect match details, stats, and odds from API before analyzing."""
     details: dict[str, Any] = {"match": None, "stats": None, "odds": []}
-
     try:
         res = await api_get(f"/matches/{match_id}")
         if isinstance(res, dict):
             details["match"] = res.get("data") or res
     except Exception:
         pass
-
     for path, params in (
         (f"/matches/{match_id}/statistics", {}),
         ("/statistics", {"matchId": match_id}),
@@ -475,7 +486,6 @@ async def fetch_match_details(match_id: Any) -> dict[str, Any]:
                 break
         except Exception:
             continue
-
     details["odds"] = await get_bookmakers(match_id)
     return details
 
@@ -509,7 +519,7 @@ def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
             total = sum(1 / mw[k] for k in ("Home", "Draw", "Away"))
             p = {k: 1 / mw[k] / total for k in ("Home", "Draw", "Away")}
             dc = bets.get("Double Chance", {})
-            for k, name in (("Home", "بردنەوەی خانەخوێ"), ("Draw", "یەکسان"), ("Away", "بردنەوەی میوان")):
+            for k, name in (("Home", "Home Win"), ("Draw", "Draw"), ("Away", "Away Win")):
                 add(name, p[k], mw[k])
             add("1X", p["Home"] + p["Draw"], dc.get("Home/Draw"))
             add("X2", p["Draw"] + p["Away"], dc.get("Draw/Away"))
@@ -552,16 +562,19 @@ def _pick_best_bet_in_range(
     away: str,
     score: tuple[int, int] | None,
 ) -> tuple[str, str]:
-    """Return (best_bet_text, note_text) constrained to odds in [1.31, 1.51]."""
+    target_mid = (MIN_ODD + MAX_ODD) / 2
+
     in_range = [
         (pick, prob, odd)
         for pick, prob, odd in picks
         if odd and MIN_ODD <= odd <= MAX_ODD
     ]
     if in_range:
-        safe = [x for x in in_range if x[1] >= MIN_PROB]
-        pick, prob, odd = max(safe, key=lambda x: (x[1], x[2])) if safe else max(in_range, key=lambda x: x[1])
-        return f"`{pick}` · odd `{odd:.2f}` (~{prob:.0%})", "لە مەودای 1.31–1.51 هەڵبژێردراوە"
+        pick, prob, odd = max(
+            in_range,
+            key=lambda x: (x[1] >= MIN_PROB, x[1], -abs(x[2] - target_mid)),
+        )
+        return f"`{pick}` · odd `{odd:.2f}` (~{prob:.0%})", "Verified API odds in 1.31–1.51"
 
     if shot:
         h_o, d_o, a_o = shot
@@ -575,11 +588,11 @@ def _pick_best_bet_in_range(
         ]
         valid = [c for c in candidates if MIN_ODD <= c[2] <= MAX_ODD]
         if valid:
-            name, prob, odd = max(valid, key=lambda x: x[1])
-            return f"`{name}` · odd `{odd:.2f}` (~{prob:.0%})", "لە ئۆدی وێنە لە مەودای 1.31–1.51"
+            name, prob, odd = max(valid, key=lambda x: (x[1], -abs(x[2] - target_mid)))
+            return f"`{name}` · odd `{odd:.2f}` (~{prob:.0%})", "Screenshot odds in 1.31–1.51"
 
     fallback_pick = f"X2 (Draw / {away})" if (score and score[1] > score[0]) else f"1X ({home} / Draw)"
-    return f"`{fallback_pick}` · est. odd `1.40`", "هیچ ئۆدێکی فەرمی لە 1.31–1.51 نەبوو؛ نیشاندەری خەمڵێنراوە"
+    return f"`{fallback_pick}` · est. odd `1.40`", "No verified 1.31–1.51 odd; 1.40 reference lean"
 
 
 def analyze_from_api_data(
@@ -589,7 +602,6 @@ def analyze_from_api_data(
     details: dict[str, Any],
     ocr: str = "",
 ) -> str:
-    """Step 2: Analyze strictly after API data is fetched."""
     match_data = details.get("match") if isinstance(details.get("match"), dict) else fx
     if isinstance(match_data, dict):
         home = ((match_data.get("homeTeam") or {}).get("name")) or home
@@ -605,71 +617,65 @@ def analyze_from_api_data(
         status_desc = "Not in API"
         minute = _extract_minute(ocr)
         score = _extract_score(ocr)
-        source_label = "Fallback (OCR)"
+        source_label = "OCR Fallback"
 
     ocr_stats = extract_stats(ocr) if ocr else {}
     api_stats = details.get("stats")
-
-    lines = [
-        f"⚽ *{home} vs {away}*",
-        f"🏆 خول: *{league}*",
-        f"📡 سەرچاوە: *{source_label}* · دۆخ: *{status_desc}*" + (f" ({minute}')" if minute else ""),
-    ]
-
-    if score:
-        lines.append(f"📊 نمرە: *{score[0]} - {score[1]}*")
-    else:
-        lines.append("📊 نمرە: *نادیار*")
+    score_txt = f"{score[0]} - {score[1]}" if score else "N/A"
+    min_txt = f" ({minute}')" if minute else ""
 
     stat_bits = []
     for k, label in (("xg", "xG"), ("sot", "SoT"), ("corners", "Corners"), ("yellow", "YC")):
         if k in ocr_stats:
             stat_bits.append(f"{label} {ocr_stats[k][0]:g}-{ocr_stats[k][1]:g}")
-    if stat_bits:
-        lines.append("📈 ئامار: `" + " · ".join(stat_bits) + "`")
-    elif api_stats:
-        lines.append("📈 ئامار: *لە API وەرگیراوە*")
-    else:
-        lines.append("📈 ئامار: *بەردەست نییە*")
+    stats_line = " · ".join(stat_bits) if stat_bits else ("API Stats" if api_stats else "N/A")
 
     bookmakers = details.get("odds") or []
     picks = market_probs(bookmakers) if bookmakers else []
     shot = screenshot_odds(ocr) if ocr else None
 
     best_txt, best_note = _pick_best_bet_in_range(picks, shot, home, away, score)
-    lines.append(f"🔥 *BEST BET (1.31–1.51):* {best_txt}")
-    lines.append(f"💡 _{best_note}_")
 
     goal_ou = f"Under {sum(score) + 2.5:.1f}" if score else "Over 1.5 / Under 3.5"
+    cor_total = sum(ocr_stats["corners"]) if "corners" in ocr_stats else 0.0
     cor_ou = (
-        f"Over {int(sum(ocr_stats['corners'])) + 0.5:.1f} / Under 12.5"
+        f"Over {int(cor_total) + 0.5:.1f} / Under {max(12.5, int(cor_total) + 3.5):.1f}"
         if "corners" in ocr_stats
         else "Over 8.5 / Under 12.5"
     )
-    best_line = (
-        f"1X ({home} / Draw)"
-        if not score or score[0] >= score[1]
-        else f"X2 (Draw / {away})"
-    )
+    best_line = f"1X ({home} / Draw)" if not score or score[0] >= score[1] else f"X2 (Draw / {away})"
 
     items = [
-        ("Match Result (W1/X/W2)", best_line),
-        ("Goal Total (Over/Under)", goal_ou),
-        ("Corner Total (Over/Under)", cor_ou),
-        ("BTTS (YES/NO)", "YES / NO"),
-        ("1st Half — Goal (O/U)", "Under 1.5"),
-        ("1st Half — Corner (O/U)", "Over 3.5 / Under 6.5"),
-        ("1st Half — W1/X/W2", "1X"),
-        ("1st Half — Yellow Card (O/U)", "Under 3.5"),
-        ("2nd Half — W1/X/W2", best_line),
-        ("2nd Half — Corner (O/U)", "Over 2.5 / Under 6.5"),
-        ("2nd Half — Yellow Card (O/U)", "Under 3.5"),
-        ("2nd Half — Goal (O/U)", "Under 2.5"),
+        ("Match Result", best_line),
+        ("Goal Total", goal_ou),
+        ("Corner Total", cor_ou),
+        ("BTTS", "YES / NO"),
+        ("1H Goals", "Under 1.5"),
+        ("1H Corners", "Over 3.5 / Under 6.5"),
+        ("1H Result", "1X"),
+        ("1H Yellow Cards", "Under 3.5"),
+        ("2H Result", best_line),
+        ("2H Corners", "Over 2.5 / Under 6.5"),
+        ("2H Yellow Cards", "Under 3.5"),
+        ("2H Goals", "Under 2.5"),
     ]
-    lines.append("━━━━━━━━━━━━━━━━")
+
+    lines = [
+        "╭──────────────────────╮",
+        f"│ ⚽ *{home} vs {away}*",
+        "╰──────────────────────╯",
+        f"🏆 *League:* {league}",
+        f"📡 *Source:* `{source_label}` · *Status:* `{status_desc}`{min_txt}",
+        f"📊 *Score:* `{score_txt}` · *Stats:* `{stats_line}`",
+        "────────────────────────",
+        f"🔥 *BEST BET (1.31–1.51):* {best_txt}",
+        f"💡 _{best_note}_",
+        "────────────────────────",
+    ]
     for i, (k, v) in enumerate(items, 1):
-        lines.append(f"{i}. *{k}:* `{v}`")
-    lines.append("\n⚠️ مەرجی ئۆد (1.31–1.51) جێبەجێ کراوە؛ پێش گرەو ئۆدی ڕاستەوخۆ بپشکنە.")
+        lines.append(f"`{i:02d}.` *{k}:* `{v}`")
+    lines.append("────────────────────────")
+    lines.append("⚠️ _Odds filter 1.31–1.51 applied. Always verify live odds._")
     return "\n".join(lines)
 
 
@@ -748,7 +754,7 @@ async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     uid = update.effective_user.id
     if not context.args or context.args[0].lower() not in ("en", "ku"):
-        await update.message.reply_text(tr(uid, "unknown_lang"))
+        await update.message.reply_text(tr(uid, "unknown_lang"), parse_mode="Markdown")
         return
     LANG[uid] = context.args[0].lower()
     await update.message.reply_text(tr(uid, "lang"), reply_markup=start_kb(uid))
@@ -764,7 +770,7 @@ async def bet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     status = await update.message.reply_text(tr(uid, "fetching"))
     report = await analyze_match(parts[0].strip(), parts[1].strip(), status_msg=status)
-    await status.edit_text(report, parse_mode="Markdown")
+    await safe_edit(status, report)
 
 
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -826,11 +832,11 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ocr = await asyncio.wait_for(asyncio.to_thread(run_ocr, path), timeout=70)
         home, away = _extract_teams(ocr or "")
         report = await analyze_match(home, away, ocr or "", status_msg=status)
-        await status.edit_text(report, parse_mode="Markdown")
+        await safe_edit(status, report)
     except Exception:
         log.exception("photo fail")
         try:
-            await status.edit_text("❌ هەڵەیەک ڕوویدا.")
+            await status.edit_text("❌ Something went wrong while analyzing.")
         except Exception:
             pass
     finally:
