@@ -38,6 +38,15 @@ CUSTOM_GLOSSARY = {
     "shit": "پیسایی",
 }
 
+# چاککردنی هەڵەی ح/هـ لە ناو و وشەکاندا (بۆ نموونە: حولیا -> هولیا)
+NAME_AND_WORD_FIXES = {
+    "حولیا": "هولیا",
+    "حوليا": "هولیا",
+    "هوليا": "هولیا",
+    "holya": "هولیا",
+    "hulya": "هولیا",
+}
+
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
 _CACHE_LOCK = threading.Lock()
 _TRANSLATION_CACHE: dict[str, str] = {}
@@ -97,6 +106,14 @@ def apply_glossary(text: str) -> str:
     return result
 
 
+def apply_name_and_word_fixes(text: str) -> str:
+    result = text
+    for wrong_form in sorted(NAME_AND_WORD_FIXES.keys(), key=len, reverse=True):
+        right_form = NAME_AND_WORD_FIXES[wrong_form]
+        result = re.sub(rf"\b{re.escape(wrong_form)}\b", right_form, result, flags=re.IGNORECASE)
+    return result
+
+
 def normalize_sorani_text(text: str) -> str:
     """چاککردنی ڕێنووس و دەستەواژەی کوردی سۆرانی"""
     t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
@@ -122,15 +139,17 @@ def normalize_sorani_text(text: str) -> str:
         t = re.sub(pat, rep, t)
 
     t = re.sub(r"\b([ئ-ی]+)(ر)م\b", r"\1ڕم", t)
+    t = apply_name_and_word_fixes(t)
     return t
 
 
 def polish_sorani_text(text: str) -> str:
-    with_glossary = apply_glossary(text)
+    with_glossary = apply_glossary(apply_name_and_word_fixes(text))
     cleaned = FORBIDDEN_PUNCT_PATTERN.sub(" ", with_glossary)
     cleaned = cleaned.replace('"', "").replace("'", "")
     cleaned = normalize_sorani_text(cleaned)
     cleaned = apply_glossary(cleaned)
+    cleaned = apply_name_and_word_fixes(cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
