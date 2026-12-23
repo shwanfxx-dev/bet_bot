@@ -1,144 +1,126 @@
 import os
 import re
 import tempfile
-from pathlib import Path
-
-from dotenv import load_dotenv
-from telegram import Update, Document
-from telegram.ext import Application, MessageHandler, CommandHandler, ContextTypes, filters
 import srt
 from openai import OpenAI
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
-load_dotenv()
+BOT_TOKEN = "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg"
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "YOUR_OPENAI_API_KEY")
 
-# ================== ڕێکخستن ==================
-BOT_TOKEN = os.getenv("8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")          # تۆکەنی بۆتەکەت لە BotFather
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")  # کلیلی OpenAI یان هەر APIیەکی گونجاو
-OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")  # دەتوانیت بگۆڕیت بۆ Gemini یان Groq
-MODEL = os.getenv("MODEL", "gpt-4o-mini")
+client = OpenAI(api_key=OPENAI_API_KEY)
 
-client = OpenAI(api_key=OPENAI_API_KEY, base_url=OPENAI_BASE_URL)
-
-# ================== فەرهەنگی وشە ناشیرینەکان ==================
-# دەتوانیت هەر وشەیەکت دەوێت لێرە زیاد بکەیت
-SWEAR_DICT = {
-    r"\bfuck(?:ing|ed|er|s)?\b": "نەفرەت",
-    r"\bshit(?:ty|s)?\b": "قۆڕ",
-    r"\bbitch(?:es)?\b": "ڕەشە",
-    r"\basshole(?:s)?\b": "کەڕە",
-    r"\bdick(?:s)?\b": "کیر",
-    r"\bcunt(?:s)?\b": "کون",
-    r"\bmotherfucker(?:s)?\b": "کوڕی دایکت",
-    r"\bbastard(?:s)?\b": "حەرامی",
-    r"\bdamn\b": "نەفرەت",
-    r"\bhell\b": "دۆزەخ",
+# فەرهەنگی وشە تایبەتەکان (دەتوانیت وشەی زیاتر زیاد بکەیت)
+CUSTOM_GLOSSARY = {
+    "fuck": "نەفرەت",
+    "fucking": "بە نەفرەت",
+    "motherfucker": "بە نەفرەت بیت",
+    "shit": "پووچەڵ",
+    "bitch": "خوێڕی",
 }
 
-def clean_swears(text: str) -> str:
-    """وشە ناشیرینەکان بە شێوەیەکی گونجاو دەگۆڕێت پێش وەرگێڕان"""
-    for pattern, replacement in SWEAR_DICT.items():
-        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
-    return text
 
-def translate_to_sorani(text: str) -> str:
-    """وەرگێڕانی دەق بۆ کوردی سۆرانی بە شێوەیەکی جوان"""
-    if not text.strip():
-        return text
+def apply_pre_glossary(text: str) -> str:
+    """جێگۆڕکێی سەرەتایی بۆ وشە دیاریکراوەکان پێش ناردن بۆ وەرگێڕان"""
+    result = text
+    for eng_word, ku_word in CUSTOM_GLOSSARY.items():
+        result = re.sub(rf"\b{re.escape(eng_word)}\b", ku_word, result, flags=re.IGNORECASE)
+    return result
 
-    # یەکەم جار وشە ناشیرینەکان پاک دەکەینەوە
-    cleaned = clean_swears(text)
 
-    system_prompt = """تۆ وەرگێڕێکی پیشەگەری کوردی سۆرانییت. 
-ئەرکەکەت ئەوەیە کە دەقی ئینگلیزی (یان هەر زمانێکی تر) بکەیت بە **کوردی سۆرانی** بە شێوەیەکی:
-- سروشتی و جوان
-- گونجاو بۆ ژێرنووسی فیلم
-- کورت و ڕوون (چونکە ژێرنووسە)
-- وشە ناشیرینەکان بە شێوەیەکی نەرم و گونجاو وەربگێڕە (نەفرەت، بە نەفرەت بیت، قۆڕ، و هتد)
+def translate_batch_to_sorani(lines: list[str]) -> list[str]:
+    """وەرگێڕانی کۆمەڵێک دێری ژێرنووس بۆ کوردی سۆرانی بە شێوازی فیلم"""
+    glossary_text = "\n".join(f'- "{k}" => "{v}"' for k, v in CUSTOM_GLOSSARY.items())
 
-تەنها دەقی وەرگێڕدراو بنووسە، هیچ شتێکی تر زیاد مەکە."""
+    prompt = f"""
+You are a professional movie subtitle translator into natural, idiomatic Central Kurdish (Sorani).
+Translate each numbered subtitle line below into Sorani Kurdish.
 
-    try:
-        response = client.chat.completions.create(
-            model=MODEL,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": cleaned}
-            ],
-            temperature=0.3,
-        )
-        return response.choices[0].message.content.strip()
-    except Exception as e:
-        print(f"هەڵە لە وەرگێڕان: {e}")
-        return cleaned  # ئەگەر API شکستی هێنا، دەقی پاککراو دەگەڕێنینەوە
+Rules:
+1. Keep the exact number of lines and order.
+2. Keep tone natural for cinema/TV (not literal/robotic).
+3. Follow this custom glossary strictly whenever applicable:
+{glossary_text}
+4. Do NOT add timestamps, explanations, or extra quotes.
+5. Return ONLY one translation per line in the format: INDEX|||TRANSLATION
 
-def process_srt(content: str) -> str:
-    """فایلی SRT دەخوێنێتەوە و دەیکات بە کوردی"""
-    subtitles = list(srt.parse(content))
+Lines:
+""" + "\n".join(f"{i}|||{line}" for i, line in enumerate(lines))
 
-    for sub in subtitles:
-        original = sub.content
-        # هێڵەکان جیا دەکەینەوە ئەگەر زیاتر لە یەک هێڵ هەبوو
-        lines = original.split('\n')
-        translated_lines = [translate_to_sorani(line) for line in lines]
-        sub.content = '\n'.join(translated_lines)
-
-    return srt.compose(subtitles)
-
-# ================== فەرمانەکانی بۆت ==================
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "سڵاو! 👋\n\n"
-        "من بۆتێکم بۆ وەرگێڕانی ژێرنووسی فیلم بۆ **کوردی سۆرانی**.\n\n"
-        "تەنها فایلێکی `.srt` بنێرە، من وەری دەگرم و دەیکەم بە کوردی سۆرانی بە شێوەیەکی جوان.\n\n"
-        "وشە ناشیرینەکانیش بە شێوەیەکی گونجاو وەردەگێڕم."
+    response = client.responses.create(
+        model="gpt-4o-mini",
+        input=prompt,
     )
 
-async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    document: Document = update.message.document
+    output_text = response.output_text.strip()
+    translated_map = {}
 
-    if not document.file_name.lower().endswith('.srt'):
-        await update.message.reply_text("تکایە تەنها فایلێکی `.srt` بنێرە.")
+    for raw_line in output_text.splitlines():
+        if "|||" in raw_line:
+            idx_str, trans = raw_line.split("|||", 1)
+            try:
+                translated_map[int(idx_str.strip())] = trans.strip()
+            except ValueError:
+                continue
+
+    return [translated_map.get(i, lines[i]) for i in range(len(lines))]
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Please send an .srt file to translate the sentences into Kurdish."
+    )
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    doc = update.message.document
+    if not doc or not doc.file_name.lower().endswith(".srt"):
+        await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    await update.message.reply_text("⏳ فایلەکەت وەرگیرا... خەریکی وەرگێڕانم، تکایە چاوەڕوان بە...")
+    status_msg = await update.message.reply_text("Translating your .srt file to Sorani Kurdish...")
 
-    # داگرتنی فایل
-    file = await context.bot.get_file(document.file_id)
-    
-    with tempfile.TemporaryDirectory() as tmpdir:
-        input_path = Path(tmpdir) / "input.srt"
-        output_path = Path(tmpdir) / "translated_sorani.srt"
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        input_path = os.path.join(tmp_dir, doc.file_name)
+        output_path = os.path.join(tmp_dir, f"sorani_{doc.file_name}")
 
-        await file.download_to_drive(input_path)
+        tg_file = await doc.get_file()
+        await tg_file.download_to_drive(input_path)
 
-        # خوێندنەوە و وەرگێڕان
-        with open(input_path, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read()
+        with open(input_path, "r", encoding="utf-8-sig", errors="replace") as f:
+            subtitles = list(srt.parse(f.read()))
 
-        translated_content = process_srt(content)
+        batch_size = 25
+        for start_idx in range(0, len(subtitles), batch_size):
+            batch = subtitles[start_idx : start_idx + batch_size]
+            prepared = [apply_pre_glossary(sub.content.replace("\n", " ")) for sub in batch]
+            translated = translate_batch_to_sorani(prepared)
 
+            for sub, ku_text in zip(batch, translated):
+                sub.content = ku_text
+
+        srt_output = srt.compose(subtitles)
         with open(output_path, "w", encoding="utf-8") as f:
-            f.write(translated_content)
+            f.write(srt_output)
 
-        # ناردنەوەی فایل
-        await update.message.reply_document(
-            document=output_path,
-            filename=f"sorani_{document.file_name}",
-            caption="✅ ژێرنووسەکەت بە کوردی سۆرانی ئامادەیە!"
-        )
+        with open(output_path, "rb") as f:
+            await update.message.reply_document(
+                document=f,
+                filename=f"sorani_{doc.file_name}",
+                caption="Done! Here is your Sorani Kurdish .srt file.",
+            )
+
+    await status_msg.delete()
+
 
 def main():
-    if not BOT_TOKEN:
-        raise ValueError("BOT_TOKEN دانەنراوە لە .env")
-
-    app = Application.builder().token(BOT_TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-
-    print("بۆتەکە دەستی پێکرد...")
+    print("Bot is running...")
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
