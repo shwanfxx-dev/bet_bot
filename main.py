@@ -40,8 +40,8 @@ ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "6434238864"))
 DB_PATH = os.getenv("DB_PATH", "football_ai.db")
 DEFAULT_LANG = "ku"
 
-API_KEY = os.getenv("API_FOOTBALL_KEY", "105c4b6089dbff447864e993fd504693").strip()
-API_URL = "https://v3.football.api-sports.io"
+API_KEY = os.getenv("HIGHLIGHTLY_API_KEY", "cf6c255b-ea4c-440b-ae6d-e4b16dcbd725").strip()
+API_URL = "https://soccer.highlightly.net"
 TZ = "Asia/Baghdad"
 MIN_PROB = 0.90
 LANG: dict[int, str] = {}
@@ -309,20 +309,18 @@ class ApiError(Exception):
     pass
 
 
-CACHE: dict[str, tuple[float, list]] = {}
+CACHE: dict[str, tuple] = {}
 
 
-async def api_get(path: str, **params) -> list:
+async def api_get(path: str, **params):
     key = f"{path}{sorted(params.items())}"
     if key in CACHE and time.time() - CACHE[key][0] < 600:
         return CACHE[key][1]
     async with httpx.AsyncClient(timeout=20) as client:
-        r = await client.get(API_URL + path, params=params, headers={"x-apisports-key": API_KEY})
-    r.raise_for_status()
-    data = r.json()
-    if data.get("errors"):
-        raise ApiError(str(data["errors"]))
-    CACHE[key] = (time.time(), data.get("response", []))
+        r = await client.get(API_URL + path, params=params, headers={"x-rapidapi-key": API_KEY})
+    if r.status_code >= 400:
+        raise ApiError(f"{r.status_code}: {r.text[:200]}")
+    CACHE[key] = (time.time(), r.json())
     return CACHE[key][1]
 
 
@@ -337,17 +335,59 @@ async def find_fixture(home: str, away: str) -> dict | None:
     today = datetime.now(ZoneInfo(TZ)).date()
     best, best_score = None, 0.0
     for day in (today, today + timedelta(days=1)):
-        for fx in await api_get("/fixtures", date=day.isoformat(), timezone=TZ):
-            h, a = fx["teams"]["home"]["name"], fx["teams"]["away"]["name"]
-            score = max(
-                min(_similar(home, h), _similar(away, a)),
-                min(_similar(home, a), _similar(away, h)),
-            )
-            if score > best_score:
-                best, best_score = fx, score
-        if best_score >= 0.85:
-            break
+        # 100 matches per page; stop early to save the daily quota
+        for offset in range(0, 1000, 100):
+            res = await api_get("/matches", date=day.isoformat(), timezone=TZ, limit=100, offset=offset)
+            for fx in res["data"]:
+                h, a = fx["homeTeam"]["name"], fx["awayTeam"]["name"]
+                score = max(
+                    min(_similar(home, h), _similar(away, a)),
+                    min(_similar(home, a), _similar(away, h)),
+                )
+                if score > best_score:
+                    best, best_score = fx, score
+            if best_score >= 0.85:
+                return best
+            if offset + 100 >= res["pagination"]["totalCount"]:
+                break
     return best if best_score >= 0.7 else None
+
+
+async def get_bookmakers(match_id: int) -> list:
+    """Highlightly odds, reshaped for market_probs()."""
+    try:
+        res = await api_get("/odds", matchId=match_id, oddsType="prematch")
+    except ApiError as e:
+        log.info("odds unavailable: %s", e)
+        return []
+    books: dict[int, dict] = {}
+    for item in res.get("data", []):
+        for m in item.get("odds", []):
+            name, values = m["market"], m["values"]
+            book = books.setdefault(m["bookmakerId"], {})
+            if name == "Full Time Result":
+                book.setdefault("Match Winner", []).extend(values)
+            elif name == "Both Teams to Score":
+                book.setdefault("Both Teams Score", []).extend(values)
+            elif name.startswith("Total Goals "):
+                line = name.removeprefix("Total Goals ")
+                book.setdefault("Goals Over/Under", []).extend(
+                    {"value": f"{v['value']} {line}", "odd": v["odd"]} for v in values
+                )
+    return [{"bets": [{"name": n, "values": v} for n, v in b.items()]} for b in books.values()]
+
+
+async def team_form(team: dict) -> str:
+    games = await api_get("/last-five-games", teamId=team["id"])
+    marks = []
+    for g in games:
+        try:
+            hg, ag = (int(x) for x in g["state"]["score"]["current"].split("-"))
+        except (KeyError, ValueError, AttributeError):
+            continue
+        diff = hg - ag if g["homeTeam"]["id"] == team["id"] else ag - hg
+        marks.append("✅" if diff > 0 else "➖" if diff == 0 else "❌")
+    return f"{team['name']}: {''.join(marks) or 'داتا نییە'}"
 
 
 def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
@@ -399,36 +439,30 @@ async def analyze_match(home: str, away: str) -> str:
         fx = await find_fixture(home, away)
         if not fx:
             return f"❌ یاری {home} - {away} بۆ ئەمڕۆ یان سبەی نەدۆزرایەوە. بنووسە: /bet Team A - Team B"
-        h, a = fx["teams"]["home"]["name"], fx["teams"]["away"]["name"]
-        head = f"⚽ {h} vs {a}\n🏆 {fx['league']['name']}\n🕒 {fx['fixture']['date'][:16].replace('T', ' ')}\n"
-        if fx["fixture"]["status"]["short"] != "NS":
-            return head + "⛔ یارییەکە دەستیپێکردووە یان تەواوبووە. تەنها پێش یاری شیکار دەکەم."
-        fid = fx["fixture"]["id"]
-        odds = await api_get("/odds", fixture=fid)
-        pred = await api_get("/predictions", fixture=fid)
+        h, a = fx["homeTeam"]["name"], fx["awayTeam"]["name"]
+        when = datetime.fromisoformat(fx["date"].replace("Z", "+00:00")).astimezone(ZoneInfo(TZ))
+        head = f"⚽ {h} vs {a}\n🏆 {fx['league']['name']}\n🕒 {when:%Y-%m-%d %H:%M}\n"
+        if fx["state"]["description"] != "Not started":
+            return head + "⛔ تەنها پێش دەستپێکردنی یاری شیکار دەکەم."
+        bookmakers = await get_bookmakers(fx["id"])
+        form = [await team_form(fx["homeTeam"]), await team_form(fx["awayTeam"])]
     except ApiError as e:
-        return f"❌ API-Football داواکارییەکەی ڕەتکردەوە:\n{e}"
-    except httpx.HTTPError as e:
-        log.warning("API error: %s", e)
-        return "❌ پەیوەندی بە API-Football سەرکەوتوو نەبوو. دواتر هەوڵ بدەوە."
+        return f"❌ Highlightly داواکارییەکەی ڕەتکردەوە:\n{e}"
+    except (httpx.HTTPError, ValueError, KeyError) as e:
+        log.warning("API error: %r", e)
+        return "❌ هەڵە لە وەرگرتنی داتا. دواتر هەوڵ بدەوە."
 
-    lines = [head]
-    if pred:
-        p = pred[0]["predictions"]
-        pc = p.get("percent", {})
-        lines.append(f"📊 مۆدێلی API: خانەخوێ {pc.get('home')} · یەکسان {pc.get('draw')} · میوان {pc.get('away')}")
-        lines.append(f"💬 {p.get('advice')}\n")
-
-    picks = market_probs(odds[0]["bookmakers"]) if odds else []
+    lines = [head, "📊 دوایین 5 یاری (✅ بردنەوە، ➖ یەکسان، ❌ دۆڕان):", *form, ""]
+    picks = market_probs(bookmakers)
     if not picks:
-        lines.append("⛔ ئۆدی پێویست بەردەست نییە، بۆیە هیچ Bet پێشنیار ناکەم.")
+        lines.append("⛔ ئۆد بەردەست نییە (لە پلانی بێبەرامبەردا نییە، یان بۆ ئەم یارییە نییە)، بۆیە هیچ Bet پێشنیار ناکەم.")
         return "\n".join(lines)
 
     # among picks that reach the threshold, take the best paying one
-    safe = [x for x in picks if x[1] >= MIN_PROB and x[2] > 1]
+    safe = [x for x in picks if x[1] >= MIN_PROB]
     if safe:
-        pick, prob, odd = max(safe, key=lambda x: x[2])
-        lines.append(f"🔥 BEST BET: {pick}\nئەگەر: {prob:.0%} · ئۆد: {odd:.2f}")
+        pick, prob, odd = max(safe, key=lambda x: (x[2], x[1]))
+        lines.append(f"🔥 BEST BET: {pick}\nئەگەر: {prob:.0%}" + (f" · ئۆد: {odd:.2f}" if odd else " · ئۆدی ئەم بژاردەیە لە کۆمپانیاکەت ببینە") + f"")
         lines.append(f"لە هەر 100 جار نزیکەی {round((1 - prob) * 100)} جار دەدۆڕێت.")
     else:
         lines.append("⛔ هیچ بژاردەیەک ناگاتە 90%. باشترە گرەو نەکەیت.\n\nبەرزترین ئەگەرەکان:")
