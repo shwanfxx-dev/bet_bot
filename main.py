@@ -1,6 +1,8 @@
+import asyncio
 import json
 import os
 import re
+import subprocess
 import tempfile
 import urllib.parse
 import urllib.request
@@ -10,37 +12,38 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
 
+# فەرهەنگی وشە و جنێوەکان (بەبێ سانسۆر، لە پێش و پاش وەرگێڕان جێبەجێ دەکرێت)
 CUSTOM_GLOSSARY = {
-    "motherfucker": "بە نەفرەت بیت",
-    "motherfuckers": "بە نەفرەت بن",
+    "motherfucker": "قووەتی بە نەفرەت بیت",
+    "motherfuckers": "قووەتی بە نەفرەت بن",
     "fucking": "بە نەفرەت",
-    "fuck": "نەفرەت",
-    "shit": "پووچەڵ",
-    "bitch": "خوێڕی",
+    "fuck": "قووەت",
+    "shit": "پیسایی",
+    "bitch": "سۆزانی",
+    "bastard": "حەرامزادە",
+    "asshole": "قوونە",
+    "dick": "کێر",
+    "idiot": "گەمژە",
 }
 
-# لیستی ناوی کەسەکان (دەتوانیت ناوی زیاتر زیاد بکەیت بە کوردی یان ئینگلیزی)
+# لیستی ناوی کەسەکان بۆ خستنە ناو “...”
 PERSON_NAMES = {
-    "shwan",
-    "شوان",
-    "ali",
-    "عەلی",
-    "sara",
-    "سارا",
-    "ahmad",
-    "ئەحمەد",
-    "zana",
-    "زانا",
-    "karwan",
-    "کاروان",
-    "alan",
-    "ئالان",
-    "hemn",
-    "هێمن",
+    "shwan", "شوان",
+    "ali", "عەلی",
+    "sara", "سارا",
+    "ahmad", "ئەحمەد",
+    "zana", "زانا",
+    "karwan", "کاروان",
+    "alan", "ئالان",
+    "hemn", "هێمن",
 }
 
 # هێما قەدەغەکراوەکان لەناو ڕستەدا
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
+YOUTUBE_URL_PATTERN = re.compile(
+    r"(https?://(?:www\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/|embed/)|youtu\.be/)[^\s]+)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -98,35 +101,40 @@ def apply_glossary(text: str) -> str:
 
 
 def wrap_person_names(text: str) -> str:
-    """خستنە ناو دوو کەوانەی “...” بۆ ناوی کەسەکان بەبێ دووبارەکردنەوە"""
     if not PERSON_NAMES:
         return text
 
     names_sorted = sorted(PERSON_NAMES, key=len, reverse=True)
     names_pattern = "|".join(re.escape(n) for n in names_sorted)
-
-    # ئەگەر پێشتر لەناو “...” یان "..." بوو دەستی لێ نادات
     pattern = re.compile(rf'(?<!“)(?<!")(?<!\w)({names_pattern})(?!\w)(?!")(?!”)', re.IGNORECASE)
+    return pattern.sub(lambda m: f"“{m.group(1)}”", text)
 
-    def repl(match: re.Match) -> str:
-        matched = match.group(1)
-        # ئەگەر ناوەکە بە ئینگلیزی بوو و هاوتای کوردی هەبوو دەتوانیت لێرە ڕێکی بخەیت
-        return f"“{matched}”"
 
-    return pattern.sub(repl, text)
+def normalize_sorani_text(text: str) -> str:
+    """جوانترکردنی نووسینی کوردی سۆرانی"""
+    t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    # چاککردنی هەندێک دەستەواژەی وشەبەوشە بۆ شێوازی سروشتیتر
+    replacements = [
+        (r"\bئەوەی کە\b", "کە"),
+        (r"\bمن دەبێت\b", "دەبێت"),
+        (r"\bتۆ دەبێت\b", "دەبێت"),
+        (r"\bبۆ چی\b", "بۆچی"),
+        (r"\bلە سەر\b", "لەسەر"),
+        (r"\bلە ناو\b", "لەناو"),
+        (r"\bبە هۆی\b", "بەهۆی"),
+    ]
+    for pat, rep in replacements:
+        t = re.sub(pat, rep, t)
+    return t
 
 
 def polish_sorani_text(text: str) -> str:
-    """پاککردنەوەی هێماکان و جوانکردنی ڕستە کوردییەکان"""
-    # سڕینەوەی هێما داواکراوەکان
-    cleaned = FORBIDDEN_PUNCT_PATTERN.sub(" ", text)
-    # لابردنی کەوانە لاتینییە زیادەکان ئەگەر هەبوون
+    with_glossary = apply_glossary(text)
+    cleaned = FORBIDDEN_PUNCT_PATTERN.sub(" ", with_glossary)
     cleaned = cleaned.replace('"', "").replace("'", "")
-    # ڕێکخستنی بۆشاییەکان
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    # خستنە ناو کەوانەی “...” بۆ ناوی کەسەکان
+    cleaned = normalize_sorani_text(cleaned)
     cleaned = wrap_person_names(cleaned)
-    # ڕێکخستنەوەی بۆشایی دوای “...” ئەگەر پێویست بوو
+    cleaned = apply_glossary(cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
@@ -175,23 +183,45 @@ def translate_line_no_ai(line: str) -> str:
         return ""
 
     if re.search(r"[\u0600-\u06FF]", clean_line):
-        with_glossary = apply_glossary(clean_line)
-        return polish_sorani_text(with_glossary)
+        return polish_sorani_text(clean_line)
 
     translated = translate_google_free(clean_line, source_lang="auto", target_lang="ckb")
     if not translated:
         translated = translate_mymemory_free(clean_line, target_lang="ckb-IQ")
     if not translated:
-        translated = apply_glossary(clean_line)
-    else:
-        translated = apply_glossary(translated)
+        translated = clean_line
 
     return polish_sorani_text(translated)
 
 
+def download_youtube_video(url: str, out_dir: str) -> str:
+    out_template = os.path.join(out_dir, "%(title).60s.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "-f",
+        "best[ext=mp4]/best",
+        "-o",
+        out_template,
+        url,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "yt-dlp failed to download video.")
+
+    files = [
+        os.path.join(out_dir, f)
+        for f in os.listdir(out_dir)
+        if not f.endswith(".part") and os.path.isfile(os.path.join(out_dir, f))
+    ]
+    if not files:
+        raise RuntimeError("No downloaded video file found.")
+    return max(files, key=os.path.getsize)
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Please send an .srt file to translate the sentences into Kurdish."
+        "Please send an .srt file to translate the sentences into Kurdish, or send a YouTube link to download the video."
     )
 
 
@@ -201,7 +231,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file (no AI API)...")
+    status_msg = await update.message.reply_text("Translating your .srt file to Sorani Kurdish...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -229,7 +259,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_document(
                     document=f,
                     filename=f"sorani_{doc.file_name}",
-                    caption="Done! Translated without AI API.",
+                    caption="Done! Here is your Sorani Kurdish .srt file.",
                 )
 
         try:
@@ -241,6 +271,41 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_msg.edit_text(f"Translation failed: {e}")
 
 
+async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    match = YOUTUBE_URL_PATTERN.search(text)
+    if not match:
+        return
+
+    url = match.group(1)
+    status_msg = await update.message.reply_text("Downloading YouTube video...")
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            video_path = await asyncio.to_thread(download_youtube_video, url, tmp_dir)
+            size_mb = os.path.getsize(video_path) / (1024 * 1024)
+            if size_mb > 49:
+                await status_msg.edit_text(
+                    f"Video is {size_mb:.1f} MB, which exceeds Telegram Bot API upload limit."
+                )
+                return
+
+            with open(video_path, "rb") as vf:
+                await update.message.reply_video(
+                    video=vf,
+                    caption="Here is your YouTube video.",
+                    supports_streaming=True,
+                )
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+    except Exception as e:
+        await status_msg.edit_text(f"YouTube download failed: {e}")
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     print(f"Telegram error: {context.error}")
 
@@ -249,8 +314,9 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_youtube_link))
     app.add_error_handler(error_handler)
-    print("Bot is running (no AI API mode)...")
+    print("Bot is running (SRT + YouTube video)...")
     app.run_polling()
 
 
