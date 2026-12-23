@@ -1,8 +1,6 @@
-import asyncio
 import json
 import os
 import re
-import subprocess
 import tempfile
 import urllib.parse
 import urllib.request
@@ -40,10 +38,6 @@ PERSON_NAMES = {
 
 # هێما قەدەغەکراوەکان لەناو ڕستەدا
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
-YOUTUBE_URL_PATTERN = re.compile(
-    r"(https?://(?:www\.)?(?:youtube\.com/(?:watch\?v=|shorts/|live/|embed/)|youtu\.be/)[^\s]+)",
-    re.IGNORECASE,
-)
 
 
 @dataclass
@@ -113,7 +107,6 @@ def wrap_person_names(text: str) -> str:
 def normalize_sorani_text(text: str) -> str:
     """جوانترکردنی نووسینی کوردی سۆرانی"""
     t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
-    # چاککردنی هەندێک دەستەواژەی وشەبەوشە بۆ شێوازی سروشتیتر
     replacements = [
         (r"\bئەوەی کە\b", "کە"),
         (r"\bمن دەبێت\b", "دەبێت"),
@@ -194,34 +187,9 @@ def translate_line_no_ai(line: str) -> str:
     return polish_sorani_text(translated)
 
 
-def download_youtube_video(url: str, out_dir: str) -> str:
-    out_template = os.path.join(out_dir, "%(title).60s.%(ext)s")
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "-f",
-        "best[ext=mp4]/best",
-        "-o",
-        out_template,
-        url,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or "yt-dlp failed to download video.")
-
-    files = [
-        os.path.join(out_dir, f)
-        for f in os.listdir(out_dir)
-        if not f.endswith(".part") and os.path.isfile(os.path.join(out_dir, f))
-    ]
-    if not files:
-        raise RuntimeError("No downloaded video file found.")
-    return max(files, key=os.path.getsize)
-
-
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Please send an .srt file to translate the sentences into Kurdish, or send a YouTube link to download the video."
+        "Please send an .srt file to translate the sentences into Kurdish."
     )
 
 
@@ -271,41 +239,6 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_msg.edit_text(f"Translation failed: {e}")
 
 
-async def handle_youtube_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (update.message.text or "").strip()
-    match = YOUTUBE_URL_PATTERN.search(text)
-    if not match:
-        return
-
-    url = match.group(1)
-    status_msg = await update.message.reply_text("Downloading YouTube video...")
-
-    try:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            video_path = await asyncio.to_thread(download_youtube_video, url, tmp_dir)
-            size_mb = os.path.getsize(video_path) / (1024 * 1024)
-            if size_mb > 49:
-                await status_msg.edit_text(
-                    f"Video is {size_mb:.1f} MB, which exceeds Telegram Bot API upload limit."
-                )
-                return
-
-            with open(video_path, "rb") as vf:
-                await update.message.reply_video(
-                    video=vf,
-                    caption="Here is your YouTube video.",
-                    supports_streaming=True,
-                )
-
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-
-    except Exception as e:
-        await status_msg.edit_text(f"YouTube download failed: {e}")
-
-
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     print(f"Telegram error: {context.error}")
 
@@ -314,9 +247,8 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_youtube_link))
     app.add_error_handler(error_handler)
-    print("Bot is running (SRT + YouTube video)...")
+    print("Bot is running (SRT translation only)...")
     app.run_polling()
 
 
