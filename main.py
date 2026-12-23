@@ -331,7 +331,7 @@ def _similar(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
-async def find_fixture(home: str, away: str) -> dict | None:
+async def find_fixture(home: str, away: str, ocr: str = "") -> dict | None:
     today = datetime.now(ZoneInfo(TZ)).date()
     best, best_score = None, 0.0
     for day in (today, today + timedelta(days=1)):
@@ -340,10 +340,13 @@ async def find_fixture(home: str, away: str) -> dict | None:
             res = await api_get("/matches", date=day.isoformat(), timezone=TZ, limit=100, offset=offset)
             for fx in res["data"]:
                 h, a = fx["homeTeam"]["name"], fx["awayTeam"]["name"]
-                score = max(
-                    min(_similar(home, h), _similar(away, a)),
-                    min(_similar(home, a), _similar(away, h)),
-                )
+                if ocr:
+                    score = min(_in_text(h, ocr), _in_text(a, ocr))
+                else:
+                    score = max(
+                        min(_similar(home, h), _similar(away, a)),
+                        min(_similar(home, a), _similar(away, h)),
+                    )
                 if score > best_score:
                     best, best_score = fx, score
             if best_score >= 0.85:
@@ -390,6 +393,54 @@ async def team_form(team: dict) -> str:
     return f"{team['name']}: {''.join(marks) or 'داتا نییە'}"
 
 
+def _words(text: str) -> list[str]:
+    return re.sub(r"[^a-z0-9 ]", "", text.lower().replace("-", " ")).split()
+
+
+def _in_text(name: str, ocr: str) -> float:
+    """How closely a team name appears anywhere in the screenshot text."""
+    n, w = _words(name), _words(ocr)
+    target = " ".join(n)
+    if len(target) < 3:
+        return 0.0
+    return max(
+        (SequenceMatcher(None, target, " ".join(w[i : i + len(n)])).ratio() for i in range(len(w))),
+        default=0.0,
+    )
+
+
+def screenshot_odds(ocr: str) -> tuple[float, float, float] | None:
+    """The first W1 / X / W2 row on a betting-app screenshot."""
+    num = r"(\d{1,2}[.,]\d{1,3})"
+    # prefer the plain 1X2 row (labelled "X") over variants such as 1X2 (2UP), labelled "Draw"
+    m = re.search(rf"[Ww][1Il]?\s*{num}\s*[xX]\s*{num}\s*[Ww][2il]\s*{num}", ocr) or re.search(
+        rf"W[1Il]\D{{0,6}}{num}\D{{0,14}}?{num}\D{{0,14}}?W2\D{{0,6}}{num}", ocr
+    )
+    if not m:
+        return None
+    h, d, a = (float(x.replace(",", ".")) for x in m.groups())
+    # a real 1X2 market adds up to a bit over 100%; anything else is a misread
+    if min(h, d, a) <= 1 or not 1.0 <= 1 / h + 1 / d + 1 / a <= 1.25:
+        return None
+    return h, d, a
+
+
+def screenshot_report(odds: tuple[float, float, float]) -> str:
+    h, d, a = odds
+    total = 1 / h + 1 / d + 1 / a
+    ph, pd, pa = 1 / h / total, 1 / d / total, 1 / a / total
+    rows = [("1X", ph + pd), ("12", ph + pa), ("X2", pd + pa), ("W1", ph), ("X", pd), ("W2", pa)]
+    rows.sort(key=lambda r: -r[1])
+    lines = [f"💰 ئۆدی وێنەکە: W1 {h} · X {d} · W2 {a}", ""]
+    if rows[0][1] >= MIN_PROB:
+        lines.append(f"🔥 BEST BET: {rows[0][0]} ({rows[0][1]:.0%})")
+    else:
+        lines.append("⛔ هیچ بژاردەیەک ناگاتە 90%. باشترە گرەو نەکەیت.")
+    lines += [f"• {n}: {p:.0%}" for n, p in rows[:3]]
+    lines.append("\n⚠️ تەنها لە ئۆدی یەک کۆمپانیا حسابکراوە، گەرەنتی نییە.")
+    return "\n".join(lines)
+
+
 def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
     """(pick, probability with bookmaker margin removed, median odd)."""
     probs: dict[str, list[float]] = {}
@@ -434,10 +485,13 @@ def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
     return sorted(out, key=lambda x: -x[1])
 
 
-async def analyze_match(home: str, away: str) -> str:
+async def analyze_match(home: str, away: str, ocr: str = "") -> str:
+    shot = screenshot_odds(ocr)
     try:
-        fx = await find_fixture(home, away)
+        fx = await find_fixture(home, away, ocr)
         if not fx:
+            if shot:
+                return screenshot_report(shot)
             return f"❌ یاری {home} - {away} بۆ ئەمڕۆ یان سبەی نەدۆزرایەوە. بنووسە: /bet Team A - Team B"
         h, a = fx["homeTeam"]["name"], fx["awayTeam"]["name"]
         when = datetime.fromisoformat(fx["date"].replace("Z", "+00:00")).astimezone(ZoneInfo(TZ))
@@ -454,6 +508,8 @@ async def analyze_match(home: str, away: str) -> str:
 
     lines = [head, "📊 دوایین 5 یاری (✅ بردنەوە، ➖ یەکسان، ❌ دۆڕان):", *form, ""]
     picks = market_probs(bookmakers)
+    if not picks and shot:
+        return "\n".join(lines) + "\n" + screenshot_report(shot)
     if not picks:
         lines.append("⛔ ئۆد بەردەست نییە (لە پلانی بێبەرامبەردا نییە، یان بۆ ئەم یارییە نییە)، بۆیە هیچ Bet پێشنیار ناکەم.")
         return "\n".join(lines)
@@ -636,10 +692,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         log.info("OCR %s: %s", uid, ocr[:400].replace("\n", " | "))
         home, away = _extract_teams(ocr)
-        if home == "Home Team" or away == "Away Team":
-            await status.edit_text("❌ ناوی یانەکانم نەناسییەوە. بنووسە: /bet Team A - Team B")
-            return
-        await status.edit_text(await analyze_match(home, away))
+        await status.edit_text(await analyze_match(home, away, ocr))
     except Exception as exc:
         log.exception("photo fail")
         try:
