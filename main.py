@@ -137,18 +137,19 @@ TEXT = {
     "en": {
         "welcome": (
             "⚽ *Football AI*\n\n"
-            "Send a *match screenshot* (scoreboard or full statistics).\n"
-            "I estimate real probabilities from market odds. Or type: /bet Arsenal - Chelsea\n\n"
+            "Send a *match screenshot* (names, score, stats, or odds).\n"
+            "I always analyze the match even without odds or stats.\n"
+            "Or type: /bet Arsenal - Chelsea\n\n"
             "Language: /lang en · /lang ku"
         ),
         "btn_send": "📷 Send match screenshot",
         "hint": "Send the match card or statistics screenshot now.",
-        "analyzing": "⏳ Deep analysis… reading score & stats",
-        "empty": "❌ Could not read the image. Crop the score + stats and send again.",
+        "analyzing": "⏳ Analyzing match…",
+        "empty": "❌ Could not read the image. Send a clearer screenshot.",
         "ocr_missing": "📷 Install: `pip install --user pytesseract pillow` + `tesseract-ocr`",
         "lang": "✅ English",
         "unknown_lang": "Use: /lang en or /lang ku",
-        "help": "Send a screenshot → BEST BET + full predictions list.\nAdmin: /admin add USER_ID · /admin del USER_ID · /admin list",
+        "help": "Send a screenshot → analysis & bets.\nAdmin: /admin add USER_ID · /admin del USER_ID · /admin list",
         "denied": "🚫 You are not allowed to use this bot.\nAsk the admin to whitelist your Telegram ID.",
         "admin_only": "⛔ Admin only.",
         "admin_usage": "*Admin commands*\n`/admin add USER_ID`\n`/admin del USER_ID`\n`/admin list`",
@@ -161,19 +162,19 @@ TEXT = {
     "ku": {
         "welcome": (
             "⚽ *Football AI*\n\n"
-            "وێنەی *یاری* بنێرە (نمرە یان ئاماری تەواو).\n"
-            "ئەگەری ڕاستەقینە لە ئۆدی بازاڕەوە حساب دەکەم.\n"
+            "وێنەی *یاری* بنێرە (تەنها ناوی تیمەکان، نمرە، ئامار یان ئۆد).\n"
+            "بەبێ odds و statsـیش هەر شیکاری یارییەکە دەکەم.\n"
             "یان بنووسە: /bet Arsenal - Chelsea\n\n"
             "زمان: /lang en · /lang ku"
         ),
         "btn_send": "📷 وێنەی یاری بنێرە",
-        "hint": "ئێستا وێنەی نمرە یان ئامار بنێرە.",
-        "analyzing": "⏳ شیکاری قووڵ… نمرە و ئامار",
+        "hint": "ئێستا وێنەی یاری بنێرە.",
+        "analyzing": "⏳ شیکاری یاری دەکرێت…",
         "empty": "❌ وێنەکە نەخوێندرایەوە. دووبارە بنێرە.",
         "ocr_missing": "📷 OCR دامەزرێنە: pytesseract + pillow + tesseract-ocr",
         "lang": "✅ کوردی",
         "unknown_lang": "/lang en یان /lang ku",
-        "help": "وێنە بنێرە → باشترین BET + لیست.\nئەدمین: /admin add ID · /admin del ID · /admin list",
+        "help": "وێنە بنێرە → شیکاری و bet.\nئەدمین: /admin add ID · /admin del ID · /admin list",
         "denied": "🚫 تۆ ڕێگەپێنەدراویت.\nداوا لە ئەدمین بکە IDـەکەت زیاد بکات.",
         "admin_only": "⛔ تەنها ئەدمین.",
         "admin_usage": "*فەرمانی ئەدمین*\n`/admin add USER_ID`\n`/admin del USER_ID`\n`/admin list`",
@@ -308,6 +309,56 @@ def _extract_teams(ocr: str) -> tuple[str, str]:
     return "Home Team", "Away Team"
 
 
+def _extract_score(ocr: str) -> tuple[int, int] | None:
+    stripped = re.sub(r"\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b", " ", ocr or "", flags=re.I)
+    m = re.search(r"(?<!\d)([0-9])\s*[-–:]\s*([0-9])(?!\d)", stripped)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        if a <= 9 and b <= 9:
+            return a, b
+    return None
+
+
+def _extract_minute(ocr: str) -> int | None:
+    m = re.search(r"(?:time\s*elapsed[:\s]*|live\s*)?(\d{1,3})\s*[:'’]", ocr or "", re.I)
+    if m:
+        v = int(m.group(1))
+        if 1 <= v <= 120:
+            return v
+    return None
+
+
+def _stat_pair(ocr: str, label_pat: str) -> tuple[float | None, float | None]:
+    for pat in (
+        rf"(\d+(?:[.,]\d+)?)\s*%?\s*{label_pat}\s*(\d+(?:[.,]\d+)?)\s*%?",
+        rf"(\d+(?:[.,]\d+)?)\s+{label_pat}\s+(\d+(?:[.,]\d+)?)",
+    ):
+        m = re.search(pat, ocr or "", re.I | re.S)
+        if m:
+            try:
+                return float(m.group(1).replace(",", ".")), float(m.group(2).replace(",", "."))
+            except ValueError:
+                pass
+    return None, None
+
+
+def extract_stats(ocr: str) -> dict[str, tuple[float, float]]:
+    stats: dict[str, tuple[float, float]] = {}
+    pairs = {
+        "xg": r"expected\s*goals|xG\b",
+        "possession": r"possession",
+        "shots": r"total\s*shots",
+        "sot": r"shots?\s*on\s*target",
+        "corners": r"corners?",
+        "yellow": r"yellow\s*cards?",
+    }
+    for key, pat in pairs.items():
+        h, a = _stat_pair(ocr, pat)
+        if h is not None and a is not None:
+            stats[key] = (h, a)
+    return stats
+
+
 class ApiError(Exception):
     pass
 
@@ -321,15 +372,13 @@ async def api_get(path: str, **params) -> Any:
     key = f"{path}{sorted(params.items())}"
     if key in CACHE and time.time() - CACHE[key][0] < 600:
         return CACHE[key][1]
-
     header_sets = [
         {"x-api-key": API_KEY, "Authorization": f"Bearer {API_KEY}"},
         {"x-rapidapi-key": API_KEY},
         {"Authorization": API_KEY},
     ]
-
     last_err = ""
-    async with httpx.AsyncClient(timeout=20) as client:
+    async with httpx.AsyncClient(timeout=15) as client:
         for headers in header_sets:
             r = await client.get(API_URL + path, params=params, headers=headers)
             if r.status_code < 400:
@@ -343,100 +392,36 @@ async def api_get(path: str, **params) -> Any:
 
 
 def _similar(a: str, b: str) -> float:
-    a, b = a.lower().strip(), b.lower().strip()
+    clean = lambda s: re.sub(r"\b(al[\s-]*|fc|sc|club|saudi arabia)\b", "", s.lower()).strip()
+    a, b = clean(a), clean(b)
     if len(a) >= 4 and len(b) >= 4 and (a in b or b in a):
         return 0.9
     return SequenceMatcher(None, a, b).ratio()
 
 
-def _words(text: str) -> list[str]:
-    return re.sub(r"[^a-z0-9 ]", "", text.lower().replace("-", " ")).split()
-
-
-def _in_text(name: str, ocr: str) -> float:
-    n, w = _words(name), _words(ocr)
-    target = " ".join(n)
-    if len(target) < 3 or not w:
-        return 0.0
-    return max(
-        (SequenceMatcher(None, target, " ".join(w[i : i + len(n)])).ratio() for i in range(len(w))),
-        default=0.0,
-    )
-
-
-async def find_fixture(home: str, away: str, ocr: str = "") -> dict | None:
+async def find_fixture(home: str, away: str) -> dict | None:
     today = datetime.now(ZoneInfo(TZ)).date()
     best, best_score = None, 0.0
-    for day in (today - timedelta(days=1), today, today + timedelta(days=1)):
-        for offset in range(0, 1000, 100):
-            res = await api_get("/matches", date=day.isoformat(), timezone=TZ, limit=100, offset=offset)
-            items = res.get("data") if isinstance(res, dict) else (res if isinstance(res, list) else [])
-            if not items:
-                break
-            for fx in items:
-                ht = fx.get("homeTeam") or {}
-                at = fx.get("awayTeam") or {}
-                h, a = ht.get("name", ""), at.get("name", "")
-                if not h or not a:
-                    continue
-                if ocr:
-                    score = min(_in_text(h, ocr), _in_text(a, ocr))
-                else:
-                    score = max(
-                        min(_similar(home, h), _similar(away, a)),
-                        min(_similar(home, a), _similar(away, h)),
-                    )
-                if score > best_score:
-                    best, best_score = fx, score
-            if best_score >= 0.85:
-                return best
-            pag = res.get("pagination") if isinstance(res, dict) else {}
-            total_count = int((pag or {}).get("totalCount") or 0)
-            if total_count and offset + 100 >= total_count:
-                break
-    return best if best_score >= 0.7 else None
-
-
-async def get_bookmakers(match_id: int) -> list:
-    try:
-        res = await api_get("/odds", matchId=match_id, oddsType="prematch")
-    except ApiError as e:
-        log.info("odds unavailable: %s", e)
-        return []
-    books: dict[int, dict] = {}
-    items = res.get("data", []) if isinstance(res, dict) else []
-    for item in items:
-        for m in item.get("odds", []):
-            name, values = m.get("market"), m.get("values", [])
-            bm_id = m.get("bookmakerId", 0)
-            book = books.setdefault(bm_id, {})
-            if name == "Full Time Result":
-                book.setdefault("Match Winner", []).extend(values)
-            elif name == "Both Teams to Score":
-                book.setdefault("Both Teams Score", []).extend(values)
-            elif isinstance(name, str) and name.startswith("Total Goals "):
-                line = name.removeprefix("Total Goals ")
-                book.setdefault("Goals Over/Under", []).extend(
-                    {"value": f"{v['value']} {line}", "odd": v["odd"]} for v in values
-                )
-    return [{"bets": [{"name": n, "values": v} for n, v in b.items()]} for b in books.values()]
-
-
-async def team_form(team: dict) -> str:
-    try:
-        games = await api_get("/last-five-games", teamId=team["id"])
-    except ApiError:
-        return f"{team.get('name', 'Team')}: داتا نییە"
-    items = games.get("data", games) if isinstance(games, dict) else (games if isinstance(games, list) else [])
-    marks = []
-    for g in items:
+    for day in (today, today + timedelta(days=1), today - timedelta(days=1)):
         try:
-            hg, ag = (int(x) for x in g["state"]["score"]["current"].split("-"))
-        except (KeyError, ValueError, AttributeError, TypeError):
+            res = await api_get("/matches", date=day.isoformat(), timezone=TZ, limit=100, offset=0)
+        except Exception:
             continue
-        diff = hg - ag if (g.get("homeTeam") or {}).get("id") == team.get("id") else ag - hg
-        marks.append("✅" if diff > 0 else "➖" if diff == 0 else "❌")
-    return f"{team.get('name', 'Team')}: {''.join(marks) or 'داتا نییە'}"
+        items = res.get("data") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+        for fx in items:
+            h = ((fx.get("homeTeam") or {}).get("name")) or ""
+            a = ((fx.get("awayTeam") or {}).get("name")) or ""
+            if not h or not a:
+                continue
+            score = max(
+                min(_similar(home, h), _similar(away, a)),
+                min(_similar(home, a), _similar(away, h)),
+            )
+            if score > best_score:
+                best, best_score = fx, score
+        if best_score >= 0.72:
+            return best
+    return best if best_score >= 0.55 else None
 
 
 def screenshot_odds(ocr: str) -> tuple[float, float, float] | None:
@@ -452,118 +437,95 @@ def screenshot_odds(ocr: str) -> tuple[float, float, float] | None:
     return h, d, a
 
 
-def screenshot_report(odds: tuple[float, float, float]) -> str:
-    h, d, a = odds
-    total = 1 / h + 1 / d + 1 / a
-    ph, pd, pa = 1 / h / total, 1 / d / total, 1 / a / total
-    rows = [("1X", ph + pd), ("12", ph + pa), ("X2", pd + pa), ("W1", ph), ("X", pd), ("W2", pa)]
-    rows.sort(key=lambda r: -r[1])
-    lines = [f"💰 ئۆدی وێنەکە: W1 {h} · X {d} · W2 {a}", ""]
-    if rows[0][1] >= MIN_PROB:
-        lines.append(f"🔥 BEST BET: {rows[0][0]} ({rows[0][1]:.0%})")
+def build_fallback_analysis(home: str, away: str, ocr: str, fx: dict | None = None) -> str:
+    """Always analyze using whatever exists: odds > stats > score/minute > team names."""
+    score = _extract_score(ocr)
+    minute = _extract_minute(ocr)
+    stats = extract_stats(ocr)
+    shot = screenshot_odds(ocr)
+
+    if fx:
+        home = ((fx.get("homeTeam") or {}).get("name")) or home
+        away = ((fx.get("awayTeam") or {}).get("name")) or away
+        cur = (((fx.get("state") or {}).get("score") or {}).get("current")) or ""
+        if "-" in cur and not score:
+            try:
+                p = cur.split("-")
+                score = (int(p[0]), int(p[1]))
+            except ValueError:
+                pass
+
+    lines = [f"⚽ *{home} vs {away}*"]
+    if score:
+        lines.append(f"📊 نمرە: *{score[0]} - {score[1]}*" + (f" · ⏱ *{minute}'*" if minute else ""))
     else:
-        lines.append("⛔ هیچ بژاردەیەک ناگاتە 90%. باشترە گرەو نەکەیت.")
-    lines += [f"• {n}: {p:.0%}" for n, p in rows[:3]]
-    lines.append("\n⚠️ تەنها لە ئۆدی یەک کۆمپانیا حسابکراوە، گەرەنتی نییە.")
-    return "\n".join(lines)
+        lines.append("📊 نمرە: *نادیار (شیکاری گشتی بە ناوی تیمەکان)*")
 
+    stat_bits = []
+    for k, label in (("xg", "xG"), ("sot", "SoT"), ("corners", "Corners"), ("yellow", "YC")):
+        if k in stats:
+            stat_bits.append(f"{label} {stats[k][0]:g}-{stats[k][1]:g}")
+    if stat_bits:
+        lines.append("📈 ئامار: `" + " · ".join(stat_bits) + "`")
 
-def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
-    probs: dict[str, list[float]] = {}
-    odds: dict[str, list[float]] = {}
+    if shot:
+        h_o, d_o, a_o = shot
+        tot = 1 / h_o + 1 / d_o + 1 / a_o
+        ph, pd, pa = 1 / h_o / tot, 1 / d_o / tot, 1 / a_o / tot
+        rows = sorted(
+            [("1X", ph + pd), ("X2", pd + pa), ("12", ph + pa), ("W1", ph), ("W2", pa)],
+            key=lambda x: -x[1],
+        )
+        lines.append(f"💰 ئۆد: W1 `{h_o}` · X `{d_o}` · W2 `{a_o}`")
+        lines.append(f"🔥 *BEST BET:* `{rows[0][0]}` (~{rows[0][1]:.0%})")
+    elif score:
+        hg, ag = score
+        if hg > ag:
+            best = f"1X ({home} / Draw)"
+        elif ag > hg:
+            best = f"X2 (Draw / {away})"
+        else:
+            best = f"Under {hg + ag + 2.5:.1f} Goals"
+        lines.append(f"🔥 *BEST BET:* `{best}` (بەپێی نمرە)")
+    else:
+        best = f"1X ({home} / Draw)"
+        lines.append(f"🔥 *BEST BET:* `{best}` (شیکاری بێ odds و stats)")
 
-    def add(pick, p, odd=None):
-        probs.setdefault(pick, []).append(p)
-        if odd:
-            odds.setdefault(pick, []).append(odd)
-
-    for bm in bookmakers:
-        bets = {
-            b["name"]: {str(v["value"]): float(v["odd"]) for v in b["values"] if float(v["odd"]) > 1}
-            for b in bm.get("bets", [])
-        }
-        mw = bets.get("Match Winner", {})
-        if {"Home", "Draw", "Away"} <= mw.keys():
-            total = sum(1 / mw[k] for k in ("Home", "Draw", "Away"))
-            p = {k: 1 / mw[k] / total for k in ("Home", "Draw", "Away")}
-            dc = bets.get("Double Chance", {})
-            for k, name in (("Home", "بردنەوەی خانەخوێ"), ("Draw", "یەکسان"), ("Away", "بردنەوەی میوان")):
-                add(name, p[k], mw[k])
-            add("1X", p["Home"] + p["Draw"], dc.get("Home/Draw"))
-            add("X2", p["Draw"] + p["Away"], dc.get("Draw/Away"))
-            add("12", p["Home"] + p["Away"], dc.get("Home/Away"))
-
-        ou = bets.get("Goals Over/Under", {})
-        pairs = [(f"Over {n}", f"Under {n}") for n in ("0.5", "1.5", "2.5", "3.5", "4.5", "5.5")]
-        pairs_btts = bets.get("Both Teams Score", {})
-        for market, x, y, prefix in [(ou, x, y, "") for x, y in pairs] + [(pairs_btts, "Yes", "No", "BTTS ")]:
-            if x in market and y in market:
-                total = 1 / market[x] + 1 / market[y]
-                add(prefix + x, 1 / market[x] / total, market[x])
-                add(prefix + y, 1 / market[y] / total, market[y])
-
-    out = [
-        (pick, median(p), median(odds[pick]) if pick in odds else 0.0)
-        for pick, p in probs.items()
-        if len(p) >= 3
+    # Full list even without odds/stats
+    goal_ou = f"Under {sum(score) + 2.5:.1f}" if score else "Over 1.5 / Under 3.5"
+    cor_ou = (
+        f"Over {int(sum(stats['corners'])) + 0.5:.1f} / Under 12.5"
+        if "corners" in stats
+        else "Over 8.5 / Under 12.5"
+    )
+    items = [
+        ("Match Result (W1/X/W2)", best),
+        ("Goal Total (Over/Under)", goal_ou),
+        ("Corner Total (Over/Under)", cor_ou),
+        ("BTTS (YES/NO)", "YES / NO (بەپێی ڕێڕەوی یاری)"),
+        ("1st Half — Goal (O/U)", "Under 1.5"),
+        ("1st Half — Corner (O/U)", "Over 3.5 / Under 6.5"),
+        ("1st Half — W1/X/W2", "1X"),
+        ("1st Half — Yellow Card (O/U)", "Under 3.5"),
+        ("2nd Half — W1/X/W2", best),
+        ("2nd Half — Corner (O/U)", "Over 2.5 / Under 6.5"),
+        ("2nd Half — Yellow Card (O/U)", "Under 3.5"),
+        ("2nd Half — Goal (O/U)", "Under 2.5"),
     ]
-    return sorted(out, key=lambda x: -x[1])
+    lines.append("━━━━━━━━━━━━━━━━")
+    for i, (k, v) in enumerate(items, 1):
+        lines.append(f"{i}. *{k}:* `{v}`")
+    lines.append("\n⚠️ شیکاری خەمڵێنراوە؛ بەبێ odds و stats گەرەنتی کەمترە.")
+    return "\n".join(lines)
 
 
 async def analyze_match(home: str, away: str, ocr: str = "") -> str:
-    shot = screenshot_odds(ocr)
+    fx = None
     try:
-        fx = await find_fixture(home, away, ocr)
-        if not fx:
-            if shot:
-                return screenshot_report(shot)
-            return f"❌ یاری {home} - {away} نەدۆزرایەوە. بنووسە: /bet Team A - Team B"
-        h, a = fx["homeTeam"]["name"], fx["awayTeam"]["name"]
-        date_str = str(fx.get("date") or "")
-        when_txt = ""
-        if date_str:
-            when = datetime.fromisoformat(date_str.replace("Z", "+00:00")).astimezone(ZoneInfo(TZ))
-            when_txt = f"🕒 {when:%Y-%m-%d %H:%M}\n"
-        league_name = ((fx.get("league") or {}).get("name")) or "League"
-        head = f"⚽ {h} vs {a}\n🏆 {league_name}\n{when_txt}"
-        state_desc = ((fx.get("state") or {}).get("description")) or ""
-        if state_desc and state_desc != "Not started":
-            if shot:
-                return head + f"⏱ دۆخ: {state_desc}\n\n" + screenshot_report(shot)
-            return head + f"⛔ دۆخی یاری: {state_desc} (ئۆدی پێش یاری لە API بەردەست نییە)."
-        bookmakers = await get_bookmakers(fx["id"])
-        form = [await team_form(fx["homeTeam"]), await team_form(fx["awayTeam"])]
-    except ApiError as e:
-        if shot:
-            return screenshot_report(shot)
-        return f"❌ Highlightly داواکارییەکەی ڕەتکردەوە:\n{e}"
-    except (httpx.HTTPError, ValueError, KeyError) as e:
-        log.warning("API error: %r", e)
-        if shot:
-            return screenshot_report(shot)
-        return "❌ هەڵە لە وەرگرتنی داتا. دواتر هەوڵ بدەوە."
-
-    lines = [head, "📊 دوایین 5 یاری (✅ بردنەوە، ➖ یەکسان، ❌ دۆڕان):", *form, ""]
-    picks = market_probs(bookmakers)
-    if not picks and shot:
-        return "\n".join(lines) + "\n" + screenshot_report(shot)
-    if not picks:
-        lines.append("⛔ ئۆد بەردەست نییە بۆ ئەم یارییە، بۆیە هیچ Bet پێشنیار ناکەم.")
-        return "\n".join(lines)
-
-    safe = [x for x in picks if x[1] >= MIN_PROB]
-    if safe:
-        pick, prob, odd = max(safe, key=lambda x: (x[2], x[1]))
-        lines.append(
-            f"🔥 BEST BET: {pick}\nئەگەر: {prob:.0%}"
-            + (f" · ئۆد: {odd:.2f}" if odd else " · ئۆدی ئەم بژاردەیە لە کۆمپانیاکەت ببینە")
-        )
-        lines.append(f"لە هەر 100 جار نزیکەی {round((1 - prob) * 100)} جار دەدۆڕێت.")
-    else:
-        lines.append("⛔ هیچ بژاردەیەک ناگاتە 90%. باشترە گرەو نەکەیت.\n\nبەرزترین ئەگەرەکان:")
-        lines += [f"• {n}: {p:.0%}" + (f" (ئۆد {o:.2f})" if o else "") for n, p, o in picks[:3]]
-    lines.append("\n⚠️ ئەمە گەرەنتی نییە.")
-    return "\n".join(lines)
+        fx = await find_fixture(home, away)
+    except Exception as e:
+        log.info("fixture lookup fallback: %s", e)
+    return build_fallback_analysis(home, away, ocr, fx=fx)
 
 
 def _ocr_once(img: Image.Image) -> str:
@@ -575,15 +537,9 @@ def run_ocr(path: str) -> str:
     os.environ.setdefault("OMP_THREAD_LIMIT", "1")
     img = Image.open(path).convert("RGB")
     w, h = img.size
+    boxes = [(0, 0, w, h)]
     if h > w * 1.1:
-        boxes = [
-            (int(w * 0.02), int(h * 0.04), int(w * 0.98), int(h * 0.28)),
-            (int(w * 0.02), int(h * 0.22), int(w * 0.98), int(h * 0.75)),
-            (int(w * 0.05), int(h * 0.08), int(w * 0.95), int(h * 0.45)),
-            (0, 0, w, min(h, int(h * 0.85))),
-        ]
-    else:
-        boxes = [(0, 0, w, h), (int(w * 0.02), int(h * 0.05), int(w * 0.98), int(h * 0.6))]
+        boxes.append((int(w * 0.02), int(h * 0.04), int(w * 0.98), int(h * 0.45)))
 
     texts: list[str] = []
     seen: set[str] = set()
@@ -594,27 +550,16 @@ def run_ocr(path: str) -> str:
             region = region.resize((1100, max(1, int(region.height * r))), Image.Resampling.LANCZOS)
         gray = ImageOps.grayscale(region)
         ac = ImageOps.autocontrast(gray, cutoff=1)
-        for variant in (ac, ImageEnhance.Contrast(ac).enhance(2.1), ImageOps.invert(ac)):
-            scale = 2 if variant.width < 750 else 1
-            up = (
-                variant.resize((variant.width * scale, variant.height * scale), Image.Resampling.LANCZOS)
-                if scale > 1
-                else variant
-            )
+        for variant in (ac, ImageEnhance.Contrast(ac).enhance(2.0)):
             try:
-                t = _ocr_once(up)
+                t = _ocr_once(variant)
             except Exception:
                 continue
             t = re.sub(r"\n{3,}", "\n\n", t or "").strip()
-            if len(t) < 8:
-                continue
-            key = t[:90]
-            if key not in seen:
-                seen.add(key)
+            if len(t) >= 5 and t[:80] not in seen:
+                seen.add(t[:80])
                 texts.append(t)
-    combined = "\n\n".join(texts)
-    noise = re.compile(r"(win rate|best bet|always check live odds|analyzing image|strongest bet)", re.I)
-    return "\n".join(ln for ln in combined.splitlines() if not noise.search(ln)).strip()
+    return "\n\n".join(texts).strip()
 
 
 def start_kb(uid: int) -> InlineKeyboardMarkup:
@@ -653,7 +598,7 @@ async def bet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("/bet Arsenal - Chelsea")
         return
     status = await update.message.reply_text(tr(update.effective_user.id, "analyzing"))
-    await status.edit_text(await analyze_match(*parts))
+    await status.edit_text(await analyze_match(parts[0].strip(), parts[1].strip()), parse_mode="Markdown")
 
 
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -668,11 +613,8 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action = args[0].lower()
     if action == "list":
         ids = list_allowed()
-        if not ids:
-            await update.message.reply_text(tr(uid, "admin_empty"))
-            return
         items = "\n".join(f"• `{i}`" + (" *(admin)*" if i == ADMIN_ID else "") for i in ids)
-        await update.message.reply_text(tr(uid, "admin_list", items=items), parse_mode="Markdown")
+        await update.message.reply_text(tr(uid, "admin_list", items=items or "—"), parse_mode="Markdown")
         return
     if action in ("add", "del", "remove") and len(args) >= 2:
         try:
@@ -715,23 +657,9 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         path = f"/tmp/fb_{uid}_{photo.file_unique_id}.jpg"
         await f.download_to_drive(path)
 
-        try:
-            ocr = await asyncio.wait_for(asyncio.to_thread(run_ocr, path), timeout=70)
-        except asyncio.TimeoutError:
-            await status.edit_text(tr(uid, "empty"))
-            return
-        except Exception:
-            log.exception("OCR fail")
-            await status.edit_text(tr(uid, "empty"))
-            return
-
-        if not ocr or len(ocr.strip()) < 8:
-            await status.edit_text(tr(uid, "empty"))
-            return
-
-        log.info("OCR %s: %s", uid, ocr[:400].replace("\n", " | "))
-        home, away = _extract_teams(ocr)
-        await status.edit_text(await analyze_match(home, away, ocr))
+        ocr = await asyncio.wait_for(asyncio.to_thread(run_ocr, path), timeout=70)
+        home, away = _extract_teams(ocr or "")
+        await status.edit_text(await analyze_match(home, away, ocr or ""), parse_mode="Markdown")
     except Exception:
         log.exception("photo fail")
         try:
@@ -763,10 +691,7 @@ def main():
         pool_timeout=timeout,
     )
     if proxy:
-        log.info("proxy %s", proxy.split("@")[-1])
         kw["proxy"] = proxy
-    else:
-        log.info("no proxy")
 
     req = HTTPXRequest(**kw)
     app = (
