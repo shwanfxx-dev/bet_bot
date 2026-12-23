@@ -3,7 +3,14 @@ import logging
 import os
 import re
 import sqlite3
+import time
+from datetime import datetime, timedelta
+from difflib import SequenceMatcher
+from statistics import median
 from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -32,6 +39,11 @@ BOT_TOKEN = os.getenv(
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "6434238864"))
 DB_PATH = os.getenv("DB_PATH", "football_ai.db")
 DEFAULT_LANG = "ku"
+
+API_KEY = os.getenv("API_FOOTBALL_KEY", "105c4b6089dbff447864e993fd504693").strip()
+API_URL = "https://v3.football.api-sports.io"
+TZ = "Asia/Baghdad"
+MIN_PROB = 0.90
 LANG: dict[int, str] = {}
 
 TEAM_ALIASES = [
@@ -115,13 +127,15 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger("football-ai")
+# httpx logs full URLs, which contain the bot token
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 TEXT = {
     "en": {
         "welcome": (
             "⚽ *Football AI*\n\n"
             "Send a *match screenshot* (scoreboard or full statistics).\n"
-            "I highlight the *BEST BET* (est. ~90% safe lean) and list all open markets.\n\n"
+            "I estimate real probabilities from market odds. Or type: /bet Arsenal - Chelsea\n\n"
             "Language: /lang en · /lang ku"
         ),
         "btn_send": "📷 Send match screenshot",
@@ -145,8 +159,8 @@ TEXT = {
         "welcome": (
             "⚽ *Football AI*\n\n"
             "وێنەی *یاری* بنێرە (نمرە یان ئاماری تەواو).\n"
-            "*باشترین BET* (خەمڵاندنی ~90% پارێزراو) لە سەرەوە دیاری دەکەم و\n"
-            "لیستی تەواوی بازاڕە کراوەکانیش دەنێرم.\n\n"
+            "ئەگەری ڕاستەقینە لە ئۆدی بازاڕەوە حساب دەکەم.\\n"
+            "یان بنووسە: /bet Arsenal - Chelsea\\n\\n"
             "زمان: /lang en · /lang ku"
         ),
         "btn_send": "📷 وێنەی یاری بنێرە",
@@ -271,38 +285,6 @@ def _match_known_teams(ocr: str) -> list[str]:
     return sorted(first, key=lambda n: first[n])
 
 
-def _extract_score(ocr: str) -> str | None:
-    stripped = re.sub(r"(?:1st|2nd|first|second)\s*half\s*\([^)]*\)", " ", ocr or "", flags=re.I)
-    stripped = re.sub(r"\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b", " ", stripped, flags=re.I)
-    stripped = re.sub(r"(?:Match|Stage|Best Bet|Win rate|Expected goals)[^\n]*", " ", stripped, flags=re.I)
-
-    m = re.search(
-        r"([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.]{2,28}?)\s+(\d)\s*[-–:]\s*(\d)\s*\S{0,8}\s*([A-Za-zÀ-ÿ][A-Za-zÀ-ÿ\s\.]{2,28})",
-        stripped,
-    )
-    if m:
-        bad = ("tour", "round", "spain", "liga", "time", "elapsed", "half", "football", "expected", "total")
-        if not any(b in m.group(1).lower() for b in bad) and not any(b in m.group(4).lower() for b in bad):
-            return f"{m.group(2)}:{m.group(3)}"
-
-    cands = []
-    for m in re.finditer(r"(?<!\d)([0-9])\s*[-–:]\s*([0-9])(?!\d)", stripped):
-        a, b = int(m.group(1)), int(m.group(2))
-        if a > 9 or b > 9:
-            continue
-        before = stripped[max(0, m.start() - 20) : m.start()].lower()
-        if any(k in before for k in ("tour", "round", "elapsed", "starts", "penalt", "liga", "xg")):
-            continue
-        after = stripped[m.end() : m.end() + 18]
-        bonus = 3 if re.search(r"[A-Za-z]{3,}", before[-14:]) else 0
-        bonus += 3 if re.search(r"[A-Za-z]{3,}", after) else 0
-        cands.append((-(a + b + bonus), m.start(), f"{a}:{b}"))
-    if cands:
-        cands.sort()
-        return cands[0][2]
-    return None
-
-
 def _extract_teams(ocr: str) -> tuple[str, str]:
     known = _match_known_teams(ocr)
     if len(known) >= 2:
@@ -323,263 +305,135 @@ def _extract_teams(ocr: str) -> tuple[str, str]:
     return "Home Team", "Away Team"
 
 
-def _detect_stage(ocr: str) -> str:
-    low = (ocr or "").lower()
-    if re.search(r"time\s*elapsed", low):
-        m = re.search(r"time\s*elapsed[:\s]*(\d{1,3})", ocr, re.I)
-        if m:
-            minute = int(m.group(1))
-            if minute < 45:
-                return "1st_half"
-            if minute == 45:
-                return "ht"
-            return "2nd_half"
-    if re.search(r"\bht\b|half[\s-]?time", low):
-        return "ht"
-    if re.search(r"starts\s*in|not\s*started", low):
-        return "pre"
-    if re.search(r"(?<!\d)\d\s*[-–:]\s*\d(?!\d)", ocr):
-        return "live_stats"
-    return "pre"
+class ApiError(Exception):
+    pass
 
 
-def _extract_minute(ocr: str) -> int | None:
-    m = re.search(r"time\s*elapsed[:\s]*(\d{1,3})", ocr or "", re.I)
-    if m:
-        v = int(m.group(1))
-        if 1 <= v <= 120:
-            return v
-    return None
+CACHE: dict[str, tuple[float, list]] = {}
 
 
-def _stat_pair(ocr: str, label_pat: str) -> tuple[float | None, float | None]:
-    if not ocr:
-        return None, None
-    for pat in (
-        rf"(\d+(?:[.,]\d+)?)\s*%?\s*{label_pat}\s*(\d+(?:[.,]\d+)?)\s*%?",
-        rf"(\d+(?:[.,]\d+)?)\s+{label_pat}\s+(\d+(?:[.,]\d+)?)",
-    ):
-        m = re.search(pat, ocr, re.I | re.S)
-        if m:
-            try:
-                h_s, a_s = m.group(1), m.group(2)
-                if h_s is None or a_s is None:
-                    continue
-                return float(h_s.replace(",", ".")), float(a_s.replace(",", "."))
-            except ValueError:
-                pass
-    return None, None
+async def api_get(path: str, **params) -> list:
+    key = f"{path}{sorted(params.items())}"
+    if key in CACHE and time.time() - CACHE[key][0] < 600:
+        return CACHE[key][1]
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.get(API_URL + path, params=params, headers={"x-apisports-key": API_KEY})
+    r.raise_for_status()
+    data = r.json()
+    if data.get("errors"):
+        raise ApiError(str(data["errors"]))
+    CACHE[key] = (time.time(), data.get("response", []))
+    return CACHE[key][1]
 
 
-def extract_stats(ocr: str) -> dict[str, tuple[float, float]]:
-    stats: dict[str, tuple[float, float]] = {}
-    pairs = {
-        "xg": r"expected\s*goals|xG\b",
-        "possession": r"possession",
-        "shots": r"total\s*shots",
-        "sot": r"shots?\s*on\s*target",
-        "big_chances": r"big\s*chances?",
-        "corners": r"corners?",
-        "yellow": r"yellow\s*cards?",
-    }
-    for key, pat in pairs.items():
-        h, a = _stat_pair(ocr, pat)
-        if h is not None and a is not None:
-            stats[key] = (float(h), float(a))
-    return stats
+def _similar(a: str, b: str) -> float:
+    a, b = a.lower().strip(), b.lower().strip()
+    if len(a) >= 4 and len(b) >= 4 and (a in b or b in a):
+        return 0.9
+    return SequenceMatcher(None, a, b).ratio()
 
 
-def _compute_best_bet(
-    home: str,
-    away: str,
-    hg: int,
-    ag: int,
-    is_pre: bool,
-    late: bool,
-    sot_h: float | None,
-    sot_a: float | None,
-    cor_h: float | None,
-    cor_a: float | None,
-) -> tuple[str, int, str]:
-    """Return (pick, estimated_conf, reason) for the single safest bet to place."""
-    total = hg + ag
-    sot_edge = (sot_h - sot_a) if (sot_h is not None and sot_a is not None) else 0.0
-    cor_edge = (cor_h - cor_a) if (cor_h is not None and cor_a is not None) else 0.0
-
-    if not is_pre:
-        if hg > ag:
-            conf = 92 if (late or sot_edge >= 2 or cor_edge >= 2) else 90
-            return (
-                f"1X ({home} / Draw)",
-                conf,
-                f"{home} لە پێشەوەیە ({hg}:{ag}) و پشتیوانی ئامارێکی باشی هەیە.",
+async def find_fixture(home: str, away: str) -> dict | None:
+    today = datetime.now(ZoneInfo(TZ)).date()
+    best, best_score = None, 0.0
+    for day in (today, today + timedelta(days=1)):
+        for fx in await api_get("/fixtures", date=day.isoformat(), timezone=TZ):
+            h, a = fx["teams"]["home"]["name"], fx["teams"]["away"]["name"]
+            score = max(
+                min(_similar(home, h), _similar(away, a)),
+                min(_similar(home, a), _similar(away, h)),
             )
-        if ag > hg:
-            conf = 92 if (late or sot_edge <= -2 or cor_edge <= -2) else 90
-            return (
-                f"X2 (Draw / {away})",
-                conf,
-                f"{away} لە پێشەوەیە ({hg}:{ag}) و هێڵی دوو ئەگەری پارێزراوە.",
-            )
-        if late and total <= 2:
-            return (
-                f"Under {total + 1.5:.1f} Goals",
-                90,
-                f"یاری لە {hg}:{ag} یەکسانە لە خولەکەکانی کۆتاییدا.",
-            )
-        return (
-            f"Under {max(3.5, total + 1.5):.1f} Goals",
-            90,
-            "سقفـی گۆڵی Under هێڵێکی کراوە و پارێزراوە بەپێی ڕێڕەوی یاری.",
-        )
-
-    return (
-        f"1X ({home} / Draw)",
-        90,
-        "پێش دەستپێکردن، 1X مەترسی دۆڕانی ڕاستەوخۆ کەم دەکاتەوە.",
-    )
+            if score > best_score:
+                best, best_score = fx, score
+        if best_score >= 0.85:
+            break
+    return best if best_score >= 0.7 else None
 
 
-def analyze(ocr: str) -> dict:
-    ocr = ocr or ""
-    score = _extract_score(ocr)
-    home, away = _extract_teams(ocr)
-    stage = _detect_stage(ocr)
-    minute = _extract_minute(ocr)
-    stats = extract_stats(ocr)
+def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
+    """(pick, probability with bookmaker margin removed, median odd)."""
+    probs: dict[str, list[float]] = {}
+    odds: dict[str, list[float]] = {}
 
+    def add(pick, p, odd=None):
+        probs.setdefault(pick, []).append(p)
+        if odd:
+            odds.setdefault(pick, []).append(odd)
+
+    for bm in bookmakers:
+        bets = {
+            b["name"]: {str(v["value"]): float(v["odd"]) for v in b["values"] if float(v["odd"]) > 1}
+            for b in bm.get("bets", [])
+        }
+        mw = bets.get("Match Winner", {})
+        if {"Home", "Draw", "Away"} <= mw.keys():
+            total = sum(1 / mw[k] for k in ("Home", "Draw", "Away"))
+            p = {k: 1 / mw[k] / total for k in ("Home", "Draw", "Away")}
+            dc = bets.get("Double Chance", {})
+            for k, name in (("Home", "بردنەوەی خانەخوێ"), ("Draw", "یەکسان"), ("Away", "بردنەوەی میوان")):
+                add(name, p[k], mw[k])
+            add("1X", p["Home"] + p["Draw"], dc.get("Home/Draw"))
+            add("X2", p["Draw"] + p["Away"], dc.get("Draw/Away"))
+            add("12", p["Home"] + p["Away"], dc.get("Home/Away"))
+
+        ou = bets.get("Goals Over/Under", {})
+        pairs = [(f"Over {n}", f"Under {n}") for n in ("0.5", "1.5", "2.5", "3.5", "4.5", "5.5")]
+        pairs_btts = bets.get("Both Teams Score", {})
+        for market, x, y, prefix in [(ou, x, y, "") for x, y in pairs] + [(pairs_btts, "Yes", "No", "BTTS ")]:
+            if x in market and y in market:
+                total = 1 / market[x] + 1 / market[y]
+                add(prefix + x, 1 / market[x] / total, market[x])
+                add(prefix + y, 1 / market[y] / total, market[y])
+
+    # ignore picks priced by fewer than 3 bookmakers
+    out = [
+        (pick, median(p), median(odds[pick]) if pick in odds else 0.0)
+        for pick, p in probs.items()
+        if len(p) >= 3
+    ]
+    return sorted(out, key=lambda x: -x[1])
+
+
+async def analyze_match(home: str, away: str) -> str:
     try:
-        hg, ag = (int(x) for x in (score or "0:0").split(":"))
-    except ValueError:
-        hg, ag = 0, 0
-    total = hg + ag
+        fx = await find_fixture(home, away)
+        if not fx:
+            return f"❌ یاری {home} - {away} بۆ ئەمڕۆ یان سبەی نەدۆزرایەوە. بنووسە: /bet Team A - Team B"
+        h, a = fx["teams"]["home"]["name"], fx["teams"]["away"]["name"]
+        head = f"⚽ {h} vs {a}\n🏆 {fx['league']['name']}\n🕒 {fx['fixture']['date'][:16].replace('T', ' ')}\n"
+        if fx["fixture"]["status"]["short"] != "NS":
+            return head + "⛔ یارییەکە دەستیپێکردووە یان تەواوبووە. تەنها پێش یاری شیکار دەکەم."
+        fid = fx["fixture"]["id"]
+        odds = await api_get("/odds", fixture=fid)
+        pred = await api_get("/predictions", fixture=fid)
+    except ApiError as e:
+        return f"❌ API-Football داواکارییەکەی ڕەتکردەوە:\n{e}"
+    except httpx.HTTPError as e:
+        log.warning("API error: %s", e)
+        return "❌ پەیوەندی بە API-Football سەرکەوتوو نەبوو. دواتر هەوڵ بدەوە."
 
-    stage_label = {
-        "pre": "Pre-Match",
-        "1st_half": "1st Half",
-        "ht": "Half-Time",
-        "2nd_half": "2nd Half",
-        "live_stats": "Live (stats)",
-    }.get(stage, stage)
+    lines = [head]
+    if pred:
+        p = pred[0]["predictions"]
+        pc = p.get("percent", {})
+        lines.append(f"📊 مۆدێلی API: خانەخوێ {pc.get('home')} · یەکسان {pc.get('draw')} · میوان {pc.get('away')}")
+        lines.append(f"💬 {p.get('advice')}\n")
 
-    cor_h, cor_a = stats.get("corners") or (None, None)
-    sot_h, sot_a = stats.get("sot") or (None, None)
-    xg_h, xg_a = stats.get("xg") or (None, None)
-    yel_h, yel_a = stats.get("yellow") or (None, None)
+    picks = market_probs(odds[0]["bookmakers"]) if odds else []
+    if not picks:
+        lines.append("⛔ ئۆدی پێویست بەردەست نییە، بۆیە هیچ Bet پێشنیار ناکەم.")
+        return "\n".join(lines)
 
-    is_pre = stage == "pre"
-    late = (minute or 0) >= 75
-
-    best_pick, best_conf, best_reason = _compute_best_bet(
-        home, away, hg, ag, is_pre, late, sot_h, sot_a, cor_h, cor_a
-    )
-
-    if is_pre:
-        ft_res = f"1X ({home} / Draw)"
-    elif hg > ag:
-        ft_res = f"W1 ({home})" if late else f"1X ({home} / Draw)"
-    elif ag > hg:
-        ft_res = f"W2 ({away})" if late else f"X2 (Draw / {away})"
+    # among picks that reach the threshold, take the best paying one
+    safe = [x for x in picks if x[1] >= MIN_PROB and x[2] > 1]
+    if safe:
+        pick, prob, odd = max(safe, key=lambda x: x[2])
+        lines.append(f"🔥 BEST BET: {pick}\nئەگەر: {prob:.0%} · ئۆد: {odd:.2f}")
+        lines.append(f"لە هەر 100 جار نزیکەی {round((1 - prob) * 100)} جار دەدۆڕێت.")
     else:
-        ft_res = "X (Draw)" if late else f"1X ({home} / Draw)"
-
-    if is_pre:
-        goal_total = "Over 1.5 | Max Under 3.5"
-    else:
-        ceiling = max(3.5, total + 1.5) if total <= 2 else (total + 1.5)
-        goal_total = (
-            f"Under {ceiling:.1f}"
-            if late
-            else f"Over {total + 0.5:.1f} / Under {ceiling:.1f}"
-        )
-
-    if cor_h is not None and cor_a is not None:
-        ct = int(cor_h + cor_a)
-        corner_total = f"Over {ct + 0.5:.1f} / Under {max(12.5, ct + 3.5):.1f}"
-    else:
-        corner_total = "Over 8.5 / Under 12.5"
-
-    if is_pre:
-        btts = "YES (lean)"
-    elif hg > 0 and ag > 0:
-        btts = "YES (settled)"
-    else:
-        btts = "NO" if late else "YES / NO (check odds)"
-
-    h1_goal = "Under 1.5" if total == 0 else f"Under {min(3.5, total + 1.5):.1f}"
-    h1_corner = "Over 3.5 / Under 6.5"
-    h1_res = "1X" if hg >= ag else "X2"
-    h1_yc = "Under 3.5"
-
-    h2_res = ft_res
-    h2_corner = "Over 2.5 / Under 6.5"
-    h2_yc = "Under 3.5"
-    h2_goal = "Under 1.5" if late else "Over 0.5 / Under 2.5"
-
-    if sot_h is not None and sot_a is not None:
-        t1_line = f"Over {max(1.5, sot_h - 0.5):.1f}" if sot_h >= 2 else "Under 3.5"
-        t2_line = f"Over {max(1.5, sot_a - 0.5):.1f}" if sot_a >= 2 else "Under 3.5"
-        sot_txt = (
-            f"T1 ({home}): {t1_line} | T2 ({away}): {t2_line} | "
-            f"Total: Under {sot_h + sot_a + 3.5:.1f}"
-        )
-    else:
-        sot_txt = f"T1 ({home}): Under 4.5 | T2 ({away}): Under 4.5 | Total: Under 9.5"
-
-    items = [
-        ("Match Result (W1/X/W2)", ft_res),
-        ("Goal Total (Over/Under)", goal_total),
-        ("Corner Total (Over/Under)", corner_total),
-        ("BTTS (YES/NO)", btts),
-        ("1st Half — Goal (O/U)", h1_goal),
-        ("1st Half — Corner (O/U)", h1_corner),
-        ("1st Half — W1/X/W2", h1_res),
-        ("1st Half — Yellow Card (O/U)", h1_yc),
-        ("2nd Half — W1/X/W2", h2_res),
-        ("2nd Half — Corner (O/U)", h2_corner),
-        ("2nd Half — Yellow Card (O/U)", h2_yc),
-        ("2nd Half — Goal (O/U)", h2_goal),
-        ("Shots on Target (T1/T2 O/U)", sot_txt),
-    ]
-
-    bits = []
-    if xg_h is not None and xg_a is not None:
-        bits.append(f"xG {xg_h:.2f}-{xg_a:.2f}")
-    if sot_h is not None and sot_a is not None:
-        bits.append(f"SoT {int(sot_h)}-{int(sot_a)}")
-    if cor_h is not None and cor_a is not None:
-        bits.append(f"Corners {int(cor_h)}-{int(cor_a)}")
-    if yel_h is not None and yel_a is not None:
-        bits.append(f"YC {int(yel_h)}-{int(yel_a)}")
-
-    return {
-        "match": f"{home} vs {away}",
-        "score": score or ("—" if is_pre else "N/A"),
-        "stage": stage_label,
-        "minute": minute,
-        "stats_line": " · ".join(bits) if bits else "—",
-        "best_pick": best_pick,
-        "best_conf": best_conf,
-        "best_reason": best_reason,
-        "items": items,
-    }
-
-
-def format_msg(res: dict) -> str:
-    minute_txt = f" · {res['minute']}'" if res.get("minute") is not None else ""
-    lines = [
-        f"⚽ *{res['match']}*",
-        f"📊 `{res['score']}` · ⏱ *{res['stage']}*{minute_txt}",
-        f"📈 `{res['stats_line']}`",
-        "━━━━━━━━━━━━━━━━",
-        f"🔥 *BEST BET:* `{res['best_pick']}`  (~*{res['best_conf']}%* est.)",
-        f"💡 _{res['best_reason']}_",
-        "━━━━━━━━━━━━━━━━",
-    ]
-    for i, (label, val) in enumerate(res.get("items") or [], 1):
-        lines.append(f"{i}. *{label}:* `{val}`")
-    lines.append("━━━━━━━━━━━━━━━━")
-    lines.append("⚠️ هێڵی کراوە و خەمڵێنراون؛ ڕێژەی 90% گەرەنتی نییە، ئۆد بپشکنە.")
+        lines.append("⛔ هیچ بژاردەیەک ناگاتە 90%. باشترە گرەو نەکەیت.\n\nبەرزترین ئەگەرەکان:")
+        lines += [f"• {n}: {p:.0%}" + (f" (ئۆد {o:.2f})" if o else "") for n, p, o in picks[:3]]
+    lines.append("\n⚠️ ئەمە گەرەنتی نییە. قازانجی کۆمپانیای گرەو وا دەکات لە درێژخایەندا زیان بکەیت.")
     return "\n".join(lines)
 
 
@@ -662,6 +516,17 @@ async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(tr(uid, "lang"), reply_markup=start_kb(uid))
 
 
+async def bet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await require_access(update):
+        return
+    parts = re.split(r"\s+(?:-|–|vs\.?)\s+", " ".join(context.args or []), flags=re.I)
+    if len(parts) != 2:
+        await update.message.reply_text("/bet Arsenal - Chelsea")
+        return
+    status = await update.message.reply_text(tr(update.effective_user.id, "analyzing"))
+    await status.edit_text(await analyze_match(*parts))
+
+
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     if uid != ADMIN_ID:
@@ -736,12 +601,15 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         log.info("OCR %s: %s", uid, ocr[:400].replace("\n", " | "))
-        res = analyze(ocr)
-        await status.edit_text(format_msg(res), parse_mode="Markdown")
+        home, away = _extract_teams(ocr)
+        if home == "Home Team" or away == "Away Team":
+            await status.edit_text("❌ ناوی یانەکانم نەناسییەوە. بنووسە: /bet Team A - Team B")
+            return
+        await status.edit_text(await analyze_match(home, away))
     except Exception as exc:
         log.exception("photo fail")
         try:
-            await status.edit_text(f"❌ {exc}")
+            await status.edit_text("❌ هەڵەیەک ڕوویدا.")
         except Exception:
             pass
     finally:
@@ -786,6 +654,7 @@ def main():
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("lang", lang_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("bet", bet_cmd))
     app.add_handler(CallbackQueryHandler(on_hint, pattern="^hint$"))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     log.info("Bot ready · admin=%s", ADMIN_ID)
