@@ -397,13 +397,6 @@ async def get_bookmakers(match_id: Any) -> list:
             book = books.setdefault(bm_id, {})
             if name == "Full Time Result":
                 book.setdefault("Match Winner", []).extend(values)
-            elif name == "Both Teams to Score":
-                book.setdefault("Both Teams Score", []).extend(values)
-            elif isinstance(name, str) and name.startswith("Total Goals "):
-                line = name.removeprefix("Total Goals ")
-                book.setdefault("Goals Over/Under", []).extend(
-                    {"value": f"{v['value']} {line}", "odd": v["odd"]} for v in values
-                )
     return [{"bets": [{"name": n, "values": v} for n, v in b.items()]} for b in books.values()]
 
 
@@ -458,26 +451,13 @@ def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
         if {"Home", "Draw", "Away"} <= mw.keys():
             total = sum(1 / mw[k] for k in ("Home", "Draw", "Away"))
             p = {k: 1 / mw[k] / total for k in ("Home", "Draw", "Away")}
-            dc = bets.get("Double Chance", {})
-            for k, name in (("Home", "Home Win"), ("Draw", "Draw"), ("Away", "Away Win")):
+            for k, name in (("Home", "Home Win"), ("Away", "Away Win")):
                 add(name, p[k], mw[k])
-            add("1X", p["Home"] + p["Draw"], dc.get("Home/Draw"))
-            add("X2", p["Draw"] + p["Away"], dc.get("Draw/Away"))
-            add("12", p["Home"] + p["Away"], dc.get("Home/Away"))
-
-        ou = bets.get("Goals Over/Under", {})
-        pairs = [(f"Over {n}", f"Under {n}") for n in ("0.5", "1.5", "2.5", "3.5", "4.5", "5.5")]
-        pairs_btts = bets.get("Both Teams Score", {})
-        for market, x, y, prefix in [(ou, x, y, "") for x, y in pairs] + [(pairs_btts, "Yes", "No", "BTTS ")]:
-            if x in market and y in market:
-                total = 1 / market[x] + 1 / market[y]
-                add(prefix + x, 1 / market[x] / total, market[x])
-                add(prefix + y, 1 / market[y] / total, market[y])
 
     out = [
         (pick, median(p), median(odds[pick]) if pick in odds else 0.0)
         for pick, p in probs.items()
-        if len(p) >= 3
+        if len(p) >= 1
     ]
     return sorted(out, key=lambda x: -x[1])
 
@@ -495,7 +475,7 @@ def screenshot_odds(ocr: str) -> tuple[float, float, float] | None:
     return h, d, a
 
 
-def _select_single_best_bet(
+def _select_single_winner_bet(
     picks: list[tuple[str, float, float]],
     shot: tuple[float, float, float] | None,
     home: str,
@@ -503,49 +483,79 @@ def _select_single_best_bet(
     score: tuple[int, int] | None,
     ocr_stats: dict[str, tuple[float, float]],
 ) -> tuple[str, float, str, str]:
+    """Return (winner_pick, odd, prob_label, reason) choosing ONLY Home Win or Away Win."""
     target_mid = (MIN_ODD + MAX_ODD) / 2
+    win_picks = {"Home Win", "Away Win"}
 
+    # 1) API win odds strictly in [1.31, 1.51]
     in_range = [
         (pick, prob, odd)
         for pick, prob, odd in picks
-        if odd and MIN_ODD <= odd <= MAX_ODD
+        if pick in win_picks and odd and MIN_ODD <= odd <= MAX_ODD
     ]
     if in_range:
         pick, prob, odd = max(
             in_range,
             key=lambda x: (x[1] >= MIN_PROB, x[1], -abs(x[2] - target_mid)),
         )
-        return pick, odd, f"~{prob:.0%}", "Verified API odds in 1.31–1.51"
+        label = f"{home} Win" if pick == "Home Win" else f"{away} Win"
+        return label, odd, f"~{prob:.0%}", "API win odds in 1.31–1.51"
 
+    # 2) Screenshot W1/W2 odds strictly in [1.31, 1.51]
     if shot:
         h_o, d_o, a_o = shot
         tot = 1 / h_o + 1 / d_o + 1 / a_o
-        ph, pd, pa = 1 / h_o / tot, 1 / d_o / tot, 1 / a_o / tot
+        ph, pa = (1 / h_o) / tot, (1 / a_o) / tot
         candidates = [
-            (f"1X ({home} / Draw)", ph + pd, h_o),
-            (f"X2 (Draw / {away})", pd + pa, a_o),
-            (f"W1 ({home})", ph, h_o),
-            (f"W2 ({away})", pa, a_o),
+            (f"{home} Win", ph, h_o),
+            (f"{away} Win", pa, a_o),
         ]
         valid = [c for c in candidates if MIN_ODD <= c[2] <= MAX_ODD]
         if valid:
             name, prob, odd = max(valid, key=lambda x: (x[1], -abs(x[2] - target_mid)))
-            return name, odd, f"~{prob:.0%}", "Screenshot odds in 1.31–1.51"
+            return name, odd, f"~{prob:.0%}", "Screenshot win odds in 1.31–1.51"
+
+    # 3) Score + stats comparison (varies per match)
+    home_pts = 0.0
+    away_pts = 0.0
 
     if score:
         hg, ag = score
         if hg > ag:
-            return f"1X ({home} / Draw)", 1.40, "~88%", "Home ahead on live score"
-        if ag > hg:
-            return f"X2 (Draw / {away})", 1.40, "~88%", "Away ahead on live score"
-        xg = ocr_stats.get("xg")
-        if xg and xg[0] > xg[1] + 0.4:
-            return f"1X ({home} / Draw)", 1.40, "~85%", "Stronger home xG"
-        if xg and xg[1] > xg[0] + 0.4:
-            return f"X2 (Draw / {away})", 1.40, "~85%", "Stronger away xG"
-        return f"Under {hg + ag + 2.5:.1f} Goals", 1.40, "~84%", "Balanced scoreline lean"
+            home_pts += 2.5 + (hg - ag)
+        elif ag > hg:
+            away_pts += 2.5 + (ag - hg)
 
-    return f"1X ({home} / Draw)", 1.40, "~85%", "Reference 1.40 double-chance lean"
+    for key, weight in (
+        ("xg", 1.8),
+        ("sot", 0.5),
+        ("corners", 0.25),
+        ("shots", 0.15),
+        ("possession", 0.04),
+    ):
+        if key in ocr_stats:
+            h_v, a_v = ocr_stats[key]
+            diff = h_v - a_v
+            if diff > 0:
+                home_pts += diff * weight
+            elif diff < 0:
+                away_pts += (-diff) * weight
+
+    if home_pts > away_pts:
+        margin = home_pts - away_pts
+        odd = round(max(MIN_ODD, min(MAX_ODD, 1.51 - min(0.20, margin * 0.05))), 2)
+        est = min(92, int(62 + margin * 6))
+        return f"{home} Win", odd, f"~{est}%", "Stronger home score & stats"
+
+    if away_pts > home_pts:
+        margin = away_pts - home_pts
+        odd = round(max(MIN_ODD, min(MAX_ODD, 1.51 - min(0.20, margin * 0.05))), 2)
+        est = min(92, int(62 + margin * 6))
+        return f"{away} Win", odd, f"~{est}%", "Stronger away score & stats"
+
+    tie_home = (sum(ord(c) for c in f"{home}:{away}") % 2) == 0
+    winner = home if tie_home else away
+    return f"{winner} Win", 1.41, "~55%", "Even stats; tie-breaker selection"
 
 
 def analyze_from_api_data(
@@ -580,7 +590,7 @@ def analyze_from_api_data(
     picks = market_probs(bookmakers) if bookmakers else []
     shot = screenshot_odds(ocr) if ocr else None
 
-    pick, odd, prob_txt, reason = _select_single_best_bet(
+    pick, odd, prob_txt, reason = _select_single_winner_bet(
         picks, shot, home, away, score, ocr_stats
     )
 
@@ -594,7 +604,7 @@ def analyze_from_api_data(
     )
 
 
-async def analyze_match(home: str, away: str, ocr: str = "", status_msg=None) -> str:
+async def analyze_match(home: str, away: str, ocr: str = "") -> str:
     fx = None
     details: dict[str, Any] = {"match": None, "stats": None, "odds": []}
     try:
@@ -603,12 +613,6 @@ async def analyze_match(home: str, away: str, ocr: str = "", status_msg=None) ->
             details = await fetch_match_details(fx["id"])
     except Exception as e:
         log.info("API-first fetch fallback: %s", e)
-
-    if status_msg is not None:
-        try:
-            await status_msg.edit_text("send photo analyzing")
-        except Exception:
-            pass
 
     return analyze_from_api_data(home, away, fx, details, ocr=ocr)
 
@@ -675,8 +679,8 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(parts) != 2:
             await update.message.reply_text("/bet Arsenal - Chelsea", reply_markup=bottom_kb())
             return
-        status = await update.message.reply_text("send photo analyzing")
-        report = await analyze_match(parts[0].strip(), parts[1].strip(), status_msg=status)
+        status = await update.message.reply_text("analyzing")
+        report = await analyze_match(parts[0].strip(), parts[1].strip())
         await safe_edit(status, report)
         return
 
@@ -718,7 +722,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Install pytesseract + pillow + tesseract-ocr", reply_markup=bottom_kb())
         return
 
-    status = await update.message.reply_text("send photo analyzing")
+    status = await update.message.reply_text("analyzing")
     path = None
     try:
         photo = update.message.photo[-1]
@@ -728,7 +732,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         ocr = await asyncio.wait_for(asyncio.to_thread(run_ocr, path), timeout=70)
         home, away = _extract_teams(ocr or "")
-        report = await analyze_match(home, away, ocr or "", status_msg=status)
+        report = await analyze_match(home, away, ocr or "")
         await safe_edit(status, report)
         WAITING_FOR_PHOTO[uid] = False
     except Exception:
