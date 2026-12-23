@@ -1,17 +1,17 @@
 import os
 import re
 import tempfile
-import srt
+from dataclasses import dataclass
 from openai import OpenAI
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
-BOT_TOKEN = "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg"
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "YOUR_OPENAI_API_KEY")
 
 client = OpenAI(api_key=OPENAI_API_KEY)
 
-# فەرهەنگی وشە تایبەتەکان (دەتوانیت وشەی زیاتر زیاد بکەیت)
+# فەرهەنگی وشە تایبەتەکان
 CUSTOM_GLOSSARY = {
     "fuck": "نەفرەت",
     "fucking": "بە نەفرەت",
@@ -19,6 +19,55 @@ CUSTOM_GLOSSARY = {
     "shit": "پووچەڵ",
     "bitch": "خوێڕی",
 }
+
+
+@dataclass
+class SubtitleBlock:
+    index: int
+    timing: str
+    content: str
+
+
+def parse_srt(text: str) -> list[SubtitleBlock]:
+    """خوێندنەوەی فایلی SRT بەبێ کتێبخانەی دەرەکی"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+
+    raw_blocks = re.split(r"\n\s*\n+", text)
+    blocks: list[SubtitleBlock] = []
+
+    for i, raw in enumerate(raw_blocks, start=1):
+        lines = [line.rstrip() for line in raw.split("\n") if line.strip() != ""]
+        if len(lines) < 2:
+            continue
+
+        # دۆزینەوەی دێڕی تایمکۆد
+        timing_idx = 1 if "-->" in lines[1] else (0 if "-->" in lines[0] else -1)
+        if timing_idx == -1:
+            continue
+
+        timing = lines[timing_idx].strip()
+        content = "\n".join(lines[timing_idx + 1 :]).strip()
+
+        idx = i
+        if timing_idx == 1:
+            try:
+                idx = int(lines[0].strip())
+            except ValueError:
+                idx = i
+
+        blocks.append(SubtitleBlock(index=idx, timing=timing, content=content))
+
+    return blocks
+
+
+def compose_srt(blocks: list[SubtitleBlock]) -> str:
+    """نووسینەوەی بلۆکەکانی SRT بە فۆرماتی ستاندارد"""
+    out = []
+    for i, b in enumerate(blocks, start=1):
+        out.append(f"{i}\n{b.timing}\n{b.content}")
+    return "\n\n".join(out) + ("\n" if out else "")
 
 
 def apply_pre_glossary(text: str) -> str:
@@ -33,28 +82,27 @@ def translate_batch_to_sorani(lines: list[str]) -> list[str]:
     """وەرگێڕانی کۆمەڵێک دێری ژێرنووس بۆ کوردی سۆرانی بە شێوازی فیلم"""
     glossary_text = "\n".join(f'- "{k}" => "{v}"' for k, v in CUSTOM_GLOSSARY.items())
 
-    prompt = f"""
-You are a professional movie subtitle translator into natural, idiomatic Central Kurdish (Sorani).
-Translate each numbered subtitle line below into Sorani Kurdish.
-
-Rules:
-1. Keep the exact number of lines and order.
-2. Keep tone natural for cinema/TV (not literal/robotic).
-3. Follow this custom glossary strictly whenever applicable:
-{glossary_text}
-4. Do NOT add timestamps, explanations, or extra quotes.
-5. Return ONLY one translation per line in the format: INDEX|||TRANSLATION
-
-Lines:
-""" + "\n".join(f"{i}|||{line}" for i, line in enumerate(lines))
+    prompt = (
+        "You are a professional movie subtitle translator into natural, idiomatic Central Kurdish (Sorani).\n"
+        "Translate each numbered subtitle line below into Sorani Kurdish.\n\n"
+        "Rules:\n"
+        "1. Keep the exact number of lines and order.\n"
+        "2. Keep tone natural for cinema/TV (not literal/robotic).\n"
+        "3. Follow this custom glossary strictly whenever applicable:\n"
+        f"{glossary_text}\n"
+        "4. Do NOT add timestamps, explanations, or extra quotes.\n"
+        "5. Return ONLY one translation per line in the format: INDEX|||TRANSLATION\n\n"
+        "Lines:\n"
+        + "\n".join(f"{i}|||{line}" for i, line in enumerate(lines))
+    )
 
     response = client.responses.create(
         model="gpt-4o-mini",
         input=prompt,
     )
 
-    output_text = response.output_text.strip()
-    translated_map = {}
+    output_text = (response.output_text or "").strip()
+    translated_map: dict[int, str] = {}
 
     for raw_line in output_text.splitlines():
         if "|||" in raw_line:
@@ -75,7 +123,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
-    if not doc or not doc.file_name.lower().endswith(".srt"):
+    if not doc or not (doc.file_name or "").lower().endswith(".srt"):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
@@ -89,7 +137,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await tg_file.download_to_drive(input_path)
 
         with open(input_path, "r", encoding="utf-8-sig", errors="replace") as f:
-            subtitles = list(srt.parse(f.read()))
+            subtitles = parse_srt(f.read())
 
         batch_size = 25
         for start_idx in range(0, len(subtitles), batch_size):
@@ -100,7 +148,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for sub, ku_text in zip(batch, translated):
                 sub.content = ku_text
 
-        srt_output = srt.compose(subtitles)
+        srt_output = compose_srt(subtitles)
         with open(output_path, "w", encoding="utf-8") as f:
             f.write(srt_output)
 
@@ -111,7 +159,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 caption="Done! Here is your Sorani Kurdish .srt file.",
             )
 
-    await status_msg.delete()
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
 
 def main():
