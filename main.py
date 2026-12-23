@@ -1,9 +1,10 @@
+import json
 import os
 import re
 import tempfile
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
-from google import genai
-from google.genai import types
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
@@ -13,14 +14,6 @@ GEMINI_API_KEY = os.getenv(
     "AQ.Ab8RN6JbhLH7uVwxnnZ2L13WlaOGcES0xsr9OMoIJcJDoytAVA",
 )
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-
-# بەکارهێنانی HttpOptions بۆ ناردنی کلیلەکە (بۆ auth keys وەک AQ....)
-client = genai.Client(
-    api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(
-        headers={"x-goog-api-key": GEMINI_API_KEY}
-    ),
-)
 
 CUSTOM_GLOSSARY = {
     "fuck": "نەفرەت",
@@ -84,6 +77,54 @@ def apply_pre_glossary(text: str) -> str:
     return result
 
 
+def call_gemini_generate_content(prompt: str) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+    payload = {
+        "system_instruction": {
+            "parts": [{"text": "You translate SRT movie subtitles into natural Sorani Kurdish."}]
+        },
+        "contents": [
+            {"role": "user", "parts": [{"text": prompt}]}
+        ],
+        "generationConfig": {"temperature": 0.3},
+    }
+
+    data = json.dumps(payload).encode("utf-8")
+
+    # سەرەتا بە Authorization Bearer تاقی دەکاتەوە (بۆ auth keys وەک AQ....)
+    headers_list = [
+        {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {GEMINI_API_KEY}",
+        },
+        {
+            "Content-Type": "application/json",
+            "x-goog-api-key": GEMINI_API_KEY,
+        },
+    ]
+
+    last_error = None
+    for headers in headers_list:
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                candidates = body.get("candidates") or []
+                if candidates:
+                    parts = (candidates[0].get("content") or {}).get("parts") or []
+                    return "".join(p.get("text", "") for p in parts).strip()
+                return ""
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="replace")
+            last_error = RuntimeError(f"Gemini HTTP {e.code}: {err_body}")
+            if e.code not in (401, 403):
+                raise last_error
+        except Exception as e:
+            last_error = e
+
+    raise last_error or RuntimeError("Gemini request failed")
+
+
 def translate_batch_to_sorani(lines: list[str]) -> list[str]:
     glossary_text = "\n".join(f'- "{k}" => "{v}"' for k, v in CUSTOM_GLOSSARY.items())
 
@@ -101,16 +142,7 @@ def translate_batch_to_sorani(lines: list[str]) -> list[str]:
         + "\n".join(f"{i}|||{line}" for i, line in enumerate(lines))
     )
 
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction="You translate SRT movie subtitles into natural Sorani Kurdish.",
-            temperature=0.3,
-        ),
-    )
-
-    output_text = (response.text or "").strip()
+    output_text = call_gemini_generate_content(prompt)
     translated_map: dict[int, str] = {}
 
     for raw_line in output_text.splitlines():
@@ -191,7 +223,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running with Gemini...")
+    print("Bot is running with Gemini (urllib)...")
     app.run_polling()
 
 
