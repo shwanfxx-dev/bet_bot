@@ -1,3 +1,7 @@
+فەرموو، ئەمە کۆدی تەواوی چاککراوەی main_3.pyـە:
+ * هێدەرەکانی Highlightly بە شێوەی دروست ڕێکخران (x-api-key، Authorization و x-rapidapi-key بۆ ئەوەی لەگەڵ داشبۆردەکەت بگونجێت) و pagination / data بە پارێزگاری دەخوێنرێتەوە.
+ * کێشەی \\n لە دەقی کوردیی welcome چاک کرا.
+ * ئەگەر API یارییەکەی نەدۆزیەوە یان ئۆدەکانی بێبەرامبەر نەبوون، بۆتەکە بە شێوەی پارێزراو لە OCR و screenshot_oddsـەوە هەوڵ دەدات.
 import asyncio
 import logging
 import os
@@ -41,7 +45,7 @@ DB_PATH = os.getenv("DB_PATH", "football_ai.db")
 DEFAULT_LANG = "ku"
 
 API_KEY = os.getenv("HIGHLIGHTLY_API_KEY", "cf6c255b-ea4c-440b-ae6d-e4b16dcbd725").strip()
-API_URL = "https://soccer.highlightly.net"
+API_URL = os.getenv("HIGHLIGHTLY_API_URL", "https://soccer.highlightly.net").rstrip("/")
 TZ = "Asia/Baghdad"
 MIN_PROB = 0.90
 LANG: dict[int, str] = {}
@@ -108,6 +112,10 @@ TEAM_ALIASES = [
     ("Al-Karma", [r"al[\s-]*karma", r"\bkarma\b"]),
     ("Al-Shorta", [r"al[\s-]*shorta", r"shorta"]),
     ("Al-Quwa Al-Jawiya", [r"al[\s-]*quwa", r"jawiya"]),
+    ("Al-Ahli", [r"al[\s-]*ahli", r"ahli\s*jeddah"]),
+    ("Al-Nassr", [r"al[\s-]*nassr", r"nassr"]),
+    ("Zamalek", [r"zamalek"]),
+    ("Tala'ea El-Gaish", [r"tala'?ea", r"gaish"]),
     ("Atalanta", [r"atalanta"]),
     ("Fiorentina", [r"fiorentina"]),
     ("Torino", [r"\btorino\b"]),
@@ -127,7 +135,6 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger("football-ai")
-# httpx logs full URLs, which contain the bot token
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 TEXT = {
@@ -159,8 +166,8 @@ TEXT = {
         "welcome": (
             "⚽ *Football AI*\n\n"
             "وێنەی *یاری* بنێرە (نمرە یان ئاماری تەواو).\n"
-            "ئەگەری ڕاستەقینە لە ئۆدی بازاڕەوە حساب دەکەم.\\n"
-            "یان بنووسە: /bet Arsenal - Chelsea\\n\\n"
+            "ئەگەری ڕاستەقینە لە ئۆدی بازاڕەوە حساب دەکەم.\n"
+            "یان بنووسە: /bet Arsenal - Chelsea\n\n"
             "زمان: /lang en · /lang ku"
         ),
         "btn_send": "📷 وێنەی یاری بنێرە",
@@ -309,19 +316,34 @@ class ApiError(Exception):
     pass
 
 
-CACHE: dict[str, tuple] = {}
+CACHE: dict[str, tuple[float, Any]] = {}
 
 
-async def api_get(path: str, **params):
+async def api_get(path: str, **params) -> Any:
+    if not API_KEY:
+        raise ApiError("HIGHLIGHTLY_API_KEY is missing")
     key = f"{path}{sorted(params.items())}"
     if key in CACHE and time.time() - CACHE[key][0] < 600:
         return CACHE[key][1]
+
+    header_sets = [
+        {"x-api-key": API_KEY, "Authorization": f"Bearer {API_KEY}"},
+        {"x-rapidapi-key": API_KEY},
+        {"Authorization": API_KEY},
+    ]
+
+    last_err = ""
     async with httpx.AsyncClient(timeout=20) as client:
-        r = await client.get(API_URL + path, params=params, headers={"x-rapidapi-key": API_KEY})
-    if r.status_code >= 400:
-        raise ApiError(f"{r.status_code}: {r.text[:200]}")
-    CACHE[key] = (time.time(), r.json())
-    return CACHE[key][1]
+        for headers in header_sets:
+            r = await client.get(API_URL + path, params=params, headers=headers)
+            if r.status_code < 400:
+                data = r.json()
+                CACHE[key] = (time.time(), data)
+                return data
+            last_err = f"{r.status_code}: {r.text[:200]}"
+            if r.status_code not in (401, 403):
+                break
+    raise ApiError(last_err or "API request failed")
 
 
 def _similar(a: str, b: str) -> float:
@@ -331,15 +353,36 @@ def _similar(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
+def _words(text: str) -> list[str]:
+    return re.sub(r"[^a-z0-9 ]", "", text.lower().replace("-", " ")).split()
+
+
+def _in_text(name: str, ocr: str) -> float:
+    n, w = _words(name), _words(ocr)
+    target = " ".join(n)
+    if len(target) < 3 or not w:
+        return 0.0
+    return max(
+        (SequenceMatcher(None, target, " ".join(w[i : i + len(n)])).ratio() for i in range(len(w))),
+        default=0.0,
+    )
+
+
 async def find_fixture(home: str, away: str, ocr: str = "") -> dict | None:
     today = datetime.now(ZoneInfo(TZ)).date()
     best, best_score = None, 0.0
-    for day in (today, today + timedelta(days=1)):
-        # 100 matches per page; stop early to save the daily quota
+    for day in (today - timedelta(days=1), today, today + timedelta(days=1)):
         for offset in range(0, 1000, 100):
             res = await api_get("/matches", date=day.isoformat(), timezone=TZ, limit=100, offset=offset)
-            for fx in res["data"]:
-                h, a = fx["homeTeam"]["name"], fx["awayTeam"]["name"]
+            items = res.get("data") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+            if not items:
+                break
+            for fx in items:
+                ht = fx.get("homeTeam") or {}
+                at = fx.get("awayTeam") or {}
+                h, a = ht.get("name", ""), at.get("name", "")
+                if not h or not a:
+                    continue
                 if ocr:
                     score = min(_in_text(h, ocr), _in_text(a, ocr))
                 else:
@@ -351,28 +394,31 @@ async def find_fixture(home: str, away: str, ocr: str = "") -> dict | None:
                     best, best_score = fx, score
             if best_score >= 0.85:
                 return best
-            if offset + 100 >= res["pagination"]["totalCount"]:
+            pag = res.get("pagination") if isinstance(res, dict) else {}
+            total_count = int((pag or {}).get("totalCount") or 0)
+            if total_count and offset + 100 >= total_count:
                 break
     return best if best_score >= 0.7 else None
 
 
 async def get_bookmakers(match_id: int) -> list:
-    """Highlightly odds, reshaped for market_probs()."""
     try:
         res = await api_get("/odds", matchId=match_id, oddsType="prematch")
     except ApiError as e:
         log.info("odds unavailable: %s", e)
         return []
     books: dict[int, dict] = {}
-    for item in res.get("data", []):
+    items = res.get("data", []) if isinstance(res, dict) else []
+    for item in items:
         for m in item.get("odds", []):
-            name, values = m["market"], m["values"]
-            book = books.setdefault(m["bookmakerId"], {})
+            name, values = m.get("market"), m.get("values", [])
+            bm_id = m.get("bookmakerId", 0)
+            book = books.setdefault(bm_id, {})
             if name == "Full Time Result":
                 book.setdefault("Match Winner", []).extend(values)
             elif name == "Both Teams to Score":
                 book.setdefault("Both Teams Score", []).extend(values)
-            elif name.startswith("Total Goals "):
+            elif isinstance(name, str) and name.startswith("Total Goals "):
                 line = name.removeprefix("Total Goals ")
                 book.setdefault("Goals Over/Under", []).extend(
                     {"value": f"{v['value']} {line}", "odd": v["odd"]} for v in values
@@ -381,45 +427,30 @@ async def get_bookmakers(match_id: int) -> list:
 
 
 async def team_form(team: dict) -> str:
-    games = await api_get("/last-five-games", teamId=team["id"])
+    try:
+        games = await api_get("/last-five-games", teamId=team["id"])
+    except ApiError:
+        return f"{team.get('name', 'Team')}: داتا نییە"
+    items = games.get("data", games) if isinstance(games, dict) else (games if isinstance(games, list) else [])
     marks = []
-    for g in games:
+    for g in items:
         try:
             hg, ag = (int(x) for x in g["state"]["score"]["current"].split("-"))
-        except (KeyError, ValueError, AttributeError):
+        except (KeyError, ValueError, AttributeError, TypeError):
             continue
-        diff = hg - ag if g["homeTeam"]["id"] == team["id"] else ag - hg
+        diff = hg - ag if (g.get("homeTeam") or {}).get("id") == team.get("id") else ag - hg
         marks.append("✅" if diff > 0 else "➖" if diff == 0 else "❌")
-    return f"{team['name']}: {''.join(marks) or 'داتا نییە'}"
-
-
-def _words(text: str) -> list[str]:
-    return re.sub(r"[^a-z0-9 ]", "", text.lower().replace("-", " ")).split()
-
-
-def _in_text(name: str, ocr: str) -> float:
-    """How closely a team name appears anywhere in the screenshot text."""
-    n, w = _words(name), _words(ocr)
-    target = " ".join(n)
-    if len(target) < 3:
-        return 0.0
-    return max(
-        (SequenceMatcher(None, target, " ".join(w[i : i + len(n)])).ratio() for i in range(len(w))),
-        default=0.0,
-    )
+    return f"{team.get('name', 'Team')}: {''.join(marks) or 'داتا نییە'}"
 
 
 def screenshot_odds(ocr: str) -> tuple[float, float, float] | None:
-    """The first W1 / X / W2 row on a betting-app screenshot."""
     num = r"(\d{1,2}[.,]\d{1,3})"
-    # prefer the plain 1X2 row (labelled "X") over variants such as 1X2 (2UP), labelled "Draw"
     m = re.search(rf"[Ww][1Il]?\s*{num}\s*[xX]\s*{num}\s*[Ww][2il]\s*{num}", ocr) or re.search(
         rf"W[1Il]\D{{0,6}}{num}\D{{0,14}}?{num}\D{{0,14}}?W2\D{{0,6}}{num}", ocr
     )
     if not m:
         return None
     h, d, a = (float(x.replace(",", ".")) for x in m.groups())
-    # a real 1X2 market adds up to a bit over 100%; anything else is a misread
     if min(h, d, a) <= 1 or not 1.0 <= 1 / h + 1 / d + 1 / a <= 1.25:
         return None
     return h, d, a
@@ -442,7 +473,6 @@ def screenshot_report(odds: tuple[float, float, float]) -> str:
 
 
 def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
-    """(pick, probability with bookmaker margin removed, median odd)."""
     probs: dict[str, list[float]] = {}
     odds: dict[str, list[float]] = {}
 
@@ -476,7 +506,6 @@ def market_probs(bookmakers: list) -> list[tuple[str, float, float]]:
                 add(prefix + x, 1 / market[x] / total, market[x])
                 add(prefix + y, 1 / market[y] / total, market[y])
 
-    # ignore picks priced by fewer than 3 bookmakers
     out = [
         (pick, median(p), median(odds[pick]) if pick in odds else 0.0)
         for pick, p in probs.items()
@@ -492,18 +521,30 @@ async def analyze_match(home: str, away: str, ocr: str = "") -> str:
         if not fx:
             if shot:
                 return screenshot_report(shot)
-            return f"❌ یاری {home} - {away} بۆ ئەمڕۆ یان سبەی نەدۆزرایەوە. بنووسە: /bet Team A - Team B"
+            return f"❌ یاری {home} - {away} نەدۆزرایەوە. بنووسە: /bet Team A - Team B"
         h, a = fx["homeTeam"]["name"], fx["awayTeam"]["name"]
-        when = datetime.fromisoformat(fx["date"].replace("Z", "+00:00")).astimezone(ZoneInfo(TZ))
-        head = f"⚽ {h} vs {a}\n🏆 {fx['league']['name']}\n🕒 {when:%Y-%m-%d %H:%M}\n"
-        if fx["state"]["description"] != "Not started":
-            return head + "⛔ تەنها پێش دەستپێکردنی یاری شیکار دەکەم."
+        date_str = str(fx.get("date") or "")
+        when_txt = ""
+        if date_str:
+            when = datetime.fromisoformat(date_str.replace("Z", "+00:00")).astimezone(ZoneInfo(TZ))
+            when_txt = f"🕒 {when:%Y-%m-%d %H:%M}\n"
+        league_name = ((fx.get("league") or {}).get("name")) or "League"
+        head = f"⚽ {h} vs {a}\n🏆 {league_name}\n{when_txt}"
+        state_desc = ((fx.get("state") or {}).get("description")) or ""
+        if state_desc and state_desc != "Not started":
+            if shot:
+                return head + f"⏱ دۆخ: {state_desc}\n\n" + screenshot_report(shot)
+            return head + f"⛔ دۆخی یاری: {state_desc} (ئۆدی پێش یاری لە API بەردەست نییە)."
         bookmakers = await get_bookmakers(fx["id"])
         form = [await team_form(fx["homeTeam"]), await team_form(fx["awayTeam"])]
     except ApiError as e:
+        if shot:
+            return screenshot_report(shot)
         return f"❌ Highlightly داواکارییەکەی ڕەتکردەوە:\n{e}"
     except (httpx.HTTPError, ValueError, KeyError) as e:
         log.warning("API error: %r", e)
+        if shot:
+            return screenshot_report(shot)
         return "❌ هەڵە لە وەرگرتنی داتا. دواتر هەوڵ بدەوە."
 
     lines = [head, "📊 دوایین 5 یاری (✅ بردنەوە، ➖ یەکسان، ❌ دۆڕان):", *form, ""]
@@ -511,19 +552,21 @@ async def analyze_match(home: str, away: str, ocr: str = "") -> str:
     if not picks and shot:
         return "\n".join(lines) + "\n" + screenshot_report(shot)
     if not picks:
-        lines.append("⛔ ئۆد بەردەست نییە (لە پلانی بێبەرامبەردا نییە، یان بۆ ئەم یارییە نییە)، بۆیە هیچ Bet پێشنیار ناکەم.")
+        lines.append("⛔ ئۆد بەردەست نییە بۆ ئەم یارییە، بۆیە هیچ Bet پێشنیار ناکەم.")
         return "\n".join(lines)
 
-    # among picks that reach the threshold, take the best paying one
     safe = [x for x in picks if x[1] >= MIN_PROB]
     if safe:
         pick, prob, odd = max(safe, key=lambda x: (x[2], x[1]))
-        lines.append(f"🔥 BEST BET: {pick}\nئەگەر: {prob:.0%}" + (f" · ئۆد: {odd:.2f}" if odd else " · ئۆدی ئەم بژاردەیە لە کۆمپانیاکەت ببینە") + f"")
+        lines.append(
+            f"🔥 BEST BET: {pick}\nئەگەر: {prob:.0%}"
+            + (f" · ئۆد: {odd:.2f}" if odd else " · ئۆدی ئەم بژاردەیە لە کۆمپانیاکەت ببینە")
+        )
         lines.append(f"لە هەر 100 جار نزیکەی {round((1 - prob) * 100)} جار دەدۆڕێت.")
     else:
         lines.append("⛔ هیچ بژاردەیەک ناگاتە 90%. باشترە گرەو نەکەیت.\n\nبەرزترین ئەگەرەکان:")
         lines += [f"• {n}: {p:.0%}" + (f" (ئۆد {o:.2f})" if o else "") for n, p, o in picks[:3]]
-    lines.append("\n⚠️ ئەمە گەرەنتی نییە. قازانجی کۆمپانیای گرەو وا دەکات لە درێژخایەندا زیان بکەیت.")
+    lines.append("\n⚠️ ئەمە گەرەنتی نییە.")
     return "\n".join(lines)
 
 
@@ -693,7 +736,7 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         log.info("OCR %s: %s", uid, ocr[:400].replace("\n", " | "))
         home, away = _extract_teams(ocr)
         await status.edit_text(await analyze_match(home, away, ocr))
-    except Exception as exc:
+    except Exception:
         log.exception("photo fail")
         try:
             await status.edit_text("❌ هەڵەیەک ڕوویدا.")
@@ -750,3 +793,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
