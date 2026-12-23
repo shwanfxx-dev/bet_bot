@@ -2,22 +2,26 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
-from openai import OpenAI
+from google import genai
+from google.genai import types
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
-XAI_API_KEY = os.getenv("XAI_API_KEY", "xai-2p3SYvrR7JFo1nthR1iube5DNT4xil2mWCvY5QwqGZw7QFvHoFlB53IxgR9YOwUaA8Wp6MtnQmP8nV4J")
+GEMINI_API_KEY = os.getenv(
+    "GEMINI_API_KEY",
+    "AQ.Ab8RN6JbhLH7uVwxnnZ2L13WlaOGcES0xsr9OMoIJcJDoytAVA",
+)
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-# بەکارهێنانی OpenAI SDK لەگەڵ endpointـی xAI (Grok)
-client = OpenAI(
-    api_key=XAI_API_KEY,
-    base_url="https://api.x.ai/v1",
+# بەکارهێنانی HttpOptions بۆ ناردنی کلیلەکە (بۆ auth keys وەک AQ....)
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(
+        headers={"x-goog-api-key": GEMINI_API_KEY}
+    ),
 )
 
-GROK_MODEL = os.getenv("XAI_MODEL", "grok-3-mini")
-
-# فەرهەنگی وشە تایبەتەکان
 CUSTOM_GLOSSARY = {
     "fuck": "نەفرەت",
     "fucking": "بە نەفرەت",
@@ -35,7 +39,6 @@ class SubtitleBlock:
 
 
 def parse_srt(text: str) -> list[SubtitleBlock]:
-    """خوێندنەوەی فایلی SRT بەبێ کتێبخانەی دەرەکی"""
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return []
@@ -68,7 +71,6 @@ def parse_srt(text: str) -> list[SubtitleBlock]:
 
 
 def compose_srt(blocks: list[SubtitleBlock]) -> str:
-    """نووسینەوەی بلۆکەکانی SRT بە فۆرماتی ستاندارد"""
     out = []
     for i, b in enumerate(blocks, start=1):
         out.append(f"{i}\n{b.timing}\n{b.content}")
@@ -76,7 +78,6 @@ def compose_srt(blocks: list[SubtitleBlock]) -> str:
 
 
 def apply_pre_glossary(text: str) -> str:
-    """جێگۆڕکێی سەرەتایی بۆ وشە دیاریکراوەکان پێش ناردن بۆ وەرگێڕان"""
     result = text
     for eng_word, ku_word in CUSTOM_GLOSSARY.items():
         result = re.sub(rf"\b{re.escape(eng_word)}\b", ku_word, result, flags=re.IGNORECASE)
@@ -84,7 +85,6 @@ def apply_pre_glossary(text: str) -> str:
 
 
 def translate_batch_to_sorani(lines: list[str]) -> list[str]:
-    """وەرگێڕانی کۆمەڵێک دێری ژێرنووس بۆ کوردی سۆرانی بە Grok"""
     glossary_text = "\n".join(f'- "{k}" => "{v}"' for k, v in CUSTOM_GLOSSARY.items())
 
     prompt = (
@@ -101,16 +101,16 @@ def translate_batch_to_sorani(lines: list[str]) -> list[str]:
         + "\n".join(f"{i}|||{line}" for i, line in enumerate(lines))
     )
 
-    response = client.chat.completions.create(
-        model=GROK_MODEL,
-        messages=[
-            {"role": "system", "content": "You translate SRT movie subtitles into natural Sorani Kurdish."},
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.3,
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction="You translate SRT movie subtitles into natural Sorani Kurdish.",
+            temperature=0.3,
+        ),
     )
 
-    output_text = (response.choices[0].message.content or "").strip()
+    output_text = (response.text or "").strip()
     translated_map: dict[int, str] = {}
 
     for raw_line in output_text.splitlines():
@@ -138,47 +138,60 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     status_msg = await update.message.reply_text("Translating your .srt file to Sorani Kurdish...")
 
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        input_path = os.path.join(tmp_dir, doc.file_name)
-        output_path = os.path.join(tmp_dir, f"sorani_{doc.file_name}")
-
-        tg_file = await doc.get_file()
-        await tg_file.download_to_drive(input_path)
-
-        with open(input_path, "r", encoding="utf-8-sig", errors="replace") as f:
-            subtitles = parse_srt(f.read())
-
-        batch_size = 25
-        for start_idx in range(0, len(subtitles), batch_size):
-            batch = subtitles[start_idx : start_idx + batch_size]
-            prepared = [apply_pre_glossary(sub.content.replace("\n", " ")) for sub in batch]
-            translated = translate_batch_to_sorani(prepared)
-
-            for sub, ku_text in zip(batch, translated):
-                sub.content = ku_text
-
-        srt_output = compose_srt(subtitles)
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(srt_output)
-
-        with open(output_path, "rb") as f:
-            await update.message.reply_document(
-                document=f,
-                filename=f"sorani_{doc.file_name}",
-                caption="Done! Here is your Sorani Kurdish .srt file.",
-            )
-
     try:
-        await status_msg.delete()
-    except Exception:
-        pass
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            input_path = os.path.join(tmp_dir, doc.file_name)
+            output_path = os.path.join(tmp_dir, f"sorani_{doc.file_name}")
+
+            tg_file = await doc.get_file()
+            await tg_file.download_to_drive(input_path)
+
+            with open(input_path, "r", encoding="utf-8-sig", errors="replace") as f:
+                subtitles = parse_srt(f.read())
+
+            if not subtitles:
+                await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
+                return
+
+            batch_size = 25
+            for start_idx in range(0, len(subtitles), batch_size):
+                batch = subtitles[start_idx : start_idx + batch_size]
+                prepared = [apply_pre_glossary(sub.content.replace("\n", " ")) for sub in batch]
+                translated = translate_batch_to_sorani(prepared)
+
+                for sub, ku_text in zip(batch, translated):
+                    sub.content = ku_text
+
+            srt_output = compose_srt(subtitles)
+            with open(output_path, "w", encoding="utf-8") as f:
+                f.write(srt_output)
+
+            with open(output_path, "rb") as f:
+                await update.message.reply_document(
+                    document=f,
+                    filename=f"sorani_{doc.file_name}",
+                    caption="Done! Here is your Sorani Kurdish .srt file.",
+                )
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+    except Exception as e:
+        await status_msg.edit_text(f"Translation failed: {e}")
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    print(f"Telegram error: {context.error}")
 
 
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-    print("Bot is running with xAI Grok...")
+    app.add_error_handler(error_handler)
+    print("Bot is running with Gemini...")
     app.run_polling()
 
 
