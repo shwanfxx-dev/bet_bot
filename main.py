@@ -12,10 +12,9 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import ReplyKeyboardMarkup, Update
 from telegram.ext import (
     Application,
-    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -38,7 +37,6 @@ BOT_TOKEN = os.getenv(
 
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "6434238864"))
 DB_PATH = os.getenv("DB_PATH", "football_ai.db")
-DEFAULT_LANG = "en"
 
 API_KEY = os.getenv("HIGHLIGHTLY_API_KEY", "cf6c255b-ea4c-440b-ae6d-e4b16dcbd725").strip()
 API_URL = os.getenv("HIGHLIGHTLY_API_URL", "https://soccer.highlightly.net").rstrip("/")
@@ -47,8 +45,8 @@ MIN_PROB = 0.90
 MIN_ODD = 1.31
 MAX_ODD = 1.51
 
-LANG: dict[int, str] = {}
-WAITING_FOR_PHOTO: dict[int, str] = {}
+BTN_BET_SPORT = "⚽ BET SPORT"
+WAITING_FOR_PHOTO: dict[int, bool] = {}
 
 TEAM_ALIASES = [
     ("Inter Milan", [r"internazionale\s*milano", r"internazionale", r"\binter\b", r"inter\s*milan"]),
@@ -137,82 +135,11 @@ logging.basicConfig(
 log = logging.getLogger("football-ai")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-TEXT = {
-    "en": {
-        "welcome": (
-            "⚽ *FOOTBALL AI*\n"
-            "Select an option below, then send your *match screenshot*:"
-        ),
-        "btn_auto": "🔥 BEST BET [API + OCR]",
-        "btn_stats": "📊 STATS ANALYSIS [MATCH]",
-        "btn_odds": "💰 ODDS FILTER [1.31–1.51]",
-        "btn_lang": "🌐 LANGUAGE [EN / KU]",
-        "wait_auto": "📷 Tap done or send the *match screenshot* now for your single BEST BET.",
-        "wait_stats": "📊 Send the *match statistics screenshot* now.",
-        "wait_odds": "💰 Send the *match odds screenshot* now (filter: 1.31–1.51).",
-        "fetching": "📡 Fetching live match data from API…",
-        "analyzing": "🧠 Selecting the single BEST BET…",
-        "empty": "❌ Could not read the image. Send a clearer match screenshot.",
-        "ocr_missing": "📷 Install OCR: `pip install --user pytesseract pillow` + `tesseract-ocr`",
-        "lang": "✅ Language updated.",
-        "unknown_lang": "Use: `/lang en` or `/lang ku`",
-        "help": "Use `/start` → press a button → send screenshot, or `/bet Home - Away`.",
-        "denied": "🚫 Access denied. Ask the admin to whitelist your Telegram ID.",
-        "admin_only": "⛔ Admin only.",
-        "admin_usage": "*Admin commands*\n`/admin add USER_ID`\n`/admin del USER_ID`\n`/admin list`",
-        "admin_added": "✅ Allowed: `{id}`",
-        "admin_removed": "✅ Removed: `{id}`",
-        "admin_list": "👥 *Allowlist*\n{items}",
-        "admin_empty": "Allowlist empty (admin only).",
-        "admin_bad_id": "Invalid ID. Example: `/admin add 123456789`",
-    },
-    "ku": {
-        "welcome": (
-            "⚽ *FOOTBALL AI*\n"
-            "یەکێک لە دوگمەکانی خوارەوە هەڵبژێرە، دواتر *وێنەی یاری* بنێرە:"
-        ),
-        "btn_auto": "🔥 BEST BET [API + OCR]",
-        "btn_stats": "📊 STATS ANALYSIS [MATCH]",
-        "btn_odds": "💰 ODDS FILTER [1.31–1.51]",
-        "btn_lang": "🌐 LANGUAGE [EN / KU]",
-        "wait_auto": "📷 ئێستا *وێنەی یاری* بنێرە تا تەنها یەک BEST BET دیاری بکەم.",
-        "wait_stats": "📊 ئێستا *وێنەی ئاماری یاری* بنێرە.",
-        "wait_odds": "💰 ئێستا *وێنەی ئۆدی یاری* بنێرە (مەودای 1.31–1.51).",
-        "fetching": "📡 Fetching live match data from API…",
-        "analyzing": "🧠 Selecting the single BEST BET…",
-        "empty": "❌ Could not read the image.",
-        "ocr_missing": "📷 Install OCR dependencies.",
-        "lang": "✅ زمان گۆڕدرا.",
-        "unknown_lang": "Use: `/lang en` or `/lang ku`",
-        "help": "Use `/start` → press a button → send screenshot.",
-        "denied": "🚫 Access denied.",
-        "admin_only": "⛔ Admin only.",
-        "admin_usage": "`/admin add ID` · `/admin del ID` · `/admin list`",
-        "admin_added": "✅ Added: `{id}`",
-        "admin_removed": "✅ Removed: `{id}`",
-        "admin_list": "{items}",
-        "admin_empty": "Empty.",
-        "admin_bad_id": "Invalid ID.",
-    },
-}
 
-
-def tr(uid: int, key: str, **kw) -> str:
-    lang = LANG.get(uid, DEFAULT_LANG)
-    tpl = TEXT.get(lang, TEXT["en"]).get(key) or TEXT["en"][key]
-    return tpl.format(**kw)
-
-
-def main_menu_kb(uid: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton(tr(uid, "btn_auto"), callback_data="mode:auto")],
-            [
-                InlineKeyboardButton(tr(uid, "btn_stats"), callback_data="mode:stats"),
-                InlineKeyboardButton(tr(uid, "btn_odds"), callback_data="mode:odds"),
-            ],
-            [InlineKeyboardButton(tr(uid, "btn_lang"), callback_data="mode:lang")],
-        ]
+def bottom_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[BTN_BET_SPORT]],
+        resize_keyboard=True,
     )
 
 
@@ -266,16 +193,16 @@ async def require_access(update: Update) -> bool:
         return True
     msg = update.effective_message
     if msg:
-        await msg.reply_text(tr(user.id, "denied"))
+        await msg.reply_text("Access denied.")
     return False
 
 
-async def safe_edit(status_msg, text: str, reply_markup=None) -> None:
+async def safe_edit(status_msg, text: str) -> None:
     try:
-        await status_msg.edit_text(text, parse_mode="Markdown", reply_markup=reply_markup)
+        await status_msg.edit_text(text, parse_mode="Markdown")
     except Exception:
         plain = re.sub(r"[*_`]", "", text)
-        await status_msg.edit_text(plain, reply_markup=reply_markup)
+        await status_msg.edit_text(plain)
 
 
 def _clean(s: str | None) -> str:
@@ -576,7 +503,6 @@ def _select_single_best_bet(
     score: tuple[int, int] | None,
     ocr_stats: dict[str, tuple[float, float]],
 ) -> tuple[str, float, str, str]:
-    """Return (pick, odd, prob_label, reason) for ONE single highest-probability bet in [1.31, 1.51]."""
     target_mid = (MIN_ODD + MAX_ODD) / 2
 
     in_range = [
@@ -589,7 +515,7 @@ def _select_single_best_bet(
             in_range,
             key=lambda x: (x[1] >= MIN_PROB, x[1], -abs(x[2] - target_mid)),
         )
-        return pick, odd, f"~{prob:.0%}", "Verified API market odds in 1.31–1.51"
+        return pick, odd, f"~{prob:.0%}", "Verified API odds in 1.31–1.51"
 
     if shot:
         h_o, d_o, a_o = shot
@@ -614,10 +540,10 @@ def _select_single_best_bet(
             return f"X2 (Draw / {away})", 1.40, "~88%", "Away ahead on live score"
         xg = ocr_stats.get("xg")
         if xg and xg[0] > xg[1] + 0.4:
-            return f"1X ({home} / Draw)", 1.40, "~85%", "Stronger home xG & pressure"
+            return f"1X ({home} / Draw)", 1.40, "~85%", "Stronger home xG"
         if xg and xg[1] > xg[0] + 0.4:
-            return f"X2 (Draw / {away})", 1.40, "~85%", "Stronger away xG & pressure"
-        return f"Under {hg + ag + 2.5:.1f} Goals", 1.40, "~84%", "Balanced scoreline safety lean"
+            return f"X2 (Draw / {away})", 1.40, "~85%", "Stronger away xG"
+        return f"Under {hg + ag + 2.5:.1f} Goals", 1.40, "~84%", "Balanced scoreline lean"
 
     return f"1X ({home} / Draw)", 1.40, "~85%", "Reference 1.40 double-chance lean"
 
@@ -628,7 +554,6 @@ def analyze_from_api_data(
     fx: dict[str, Any] | None,
     details: dict[str, Any],
     ocr: str = "",
-    mode: str = "auto",
 ) -> str:
     match_data = details.get("match") if isinstance(details.get("match"), dict) else fx
     if isinstance(match_data, dict):
@@ -664,20 +589,12 @@ def analyze_from_api_data(
         f"🏆 `{league}` · `{source_label}` · `{status_desc}`{min_txt} · Score `{score_txt}`\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"🔥 *BEST BET:* `{pick}`\n"
-        f"🎯 *Odds:* `{odd:.2f}` (range `1.31–1.51`) · *Win Est:* `{prob_txt}`\n"
-        f"💡 _{reason}_\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"Mode: `{mode.upper()}` · Verify live odds before placing."
+        f"🎯 *Odds:* `{odd:.2f}` (`1.31–1.51`) · *Win Est:* `{prob_txt}`\n"
+        f"💡 _{reason}_"
     )
 
 
-async def analyze_match(
-    home: str,
-    away: str,
-    ocr: str = "",
-    status_msg=None,
-    mode: str = "auto",
-) -> str:
+async def analyze_match(home: str, away: str, ocr: str = "", status_msg=None) -> str:
     fx = None
     details: dict[str, Any] = {"match": None, "stats": None, "odds": []}
     try:
@@ -689,11 +606,11 @@ async def analyze_match(
 
     if status_msg is not None:
         try:
-            await status_msg.edit_text(tr(status_msg.chat.id, "analyzing"))
+            await status_msg.edit_text("send photo analyzing")
         except Exception:
             pass
 
-    return analyze_from_api_data(home, away, fx, details, ocr=ocr, mode=mode)
+    return analyze_from_api_data(home, away, fx, details, ocr=ocr)
 
 
 def _ocr_once(img: Image.Image) -> str:
@@ -734,94 +651,63 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_access(update):
         return
     uid = update.effective_user.id
-    WAITING_FOR_PHOTO[uid] = "auto"
+    WAITING_FOR_PHOTO[uid] = False
     await update.message.reply_text(
-        tr(uid, "welcome"),
+        "⚽ *BET SPORT*\nPress *BET SPORT* below to analyze a match.",
         parse_mode="Markdown",
-        reply_markup=main_menu_kb(uid),
+        reply_markup=bottom_kb(),
     )
 
 
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_access(update):
-        return
-    await update.message.reply_text(tr(update.effective_user.id, "help"), parse_mode="Markdown")
-
-
-async def lang_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await require_access(update):
         return
     uid = update.effective_user.id
-    if not context.args or context.args[0].lower() not in ("en", "ku"):
-        await update.message.reply_text(tr(uid, "unknown_lang"), parse_mode="Markdown")
-        return
-    LANG[uid] = context.args[0].lower()
-    await update.message.reply_text(tr(uid, "lang"), reply_markup=main_menu_kb(uid))
+    txt = (update.message.text or "").strip()
 
+    if txt.lower() in (BTN_BET_SPORT.lower(), "bet sport"):
+        WAITING_FOR_PHOTO[uid] = True
+        await update.message.reply_text("send photo analyzing", reply_markup=bottom_kb())
+        return
 
-async def bet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await require_access(update):
-        return
-    uid = update.effective_user.id
-    parts = re.split(r"\s+(?:-|–|vs\.?)\s+", " ".join(context.args or []), flags=re.I)
-    if len(parts) != 2:
-        await update.message.reply_text("/bet Arsenal - Chelsea")
-        return
-    status = await update.message.reply_text(tr(uid, "fetching"))
-    mode = WAITING_FOR_PHOTO.get(uid, "auto")
-    report = await analyze_match(parts[0].strip(), parts[1].strip(), status_msg=status, mode=mode)
-    await safe_edit(status, report, reply_markup=main_menu_kb(uid))
-
-
-async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    if uid != ADMIN_ID:
-        await update.message.reply_text(tr(uid, "admin_only"))
-        return
-    args = context.args or []
-    if not args:
-        await update.message.reply_text(tr(uid, "admin_usage"), parse_mode="Markdown")
-        return
-    action = args[0].lower()
-    if action == "list":
-        ids = list_allowed()
-        items = "\n".join(f"• `{i}`" + (" *(admin)*" if i == ADMIN_ID else "") for i in ids)
-        await update.message.reply_text(tr(uid, "admin_list", items=items or "—"), parse_mode="Markdown")
-        return
-    if action in ("add", "del", "remove") and len(args) >= 2:
-        try:
-            target = int(args[1])
-        except ValueError:
-            await update.message.reply_text(tr(uid, "admin_bad_id"), parse_mode="Markdown")
+    if txt.startswith("/bet"):
+        parts = re.split(r"\s+(?:-|–|vs\.?)\s+", txt.removeprefix("/bet").strip(), flags=re.I)
+        if len(parts) != 2:
+            await update.message.reply_text("/bet Arsenal - Chelsea", reply_markup=bottom_kb())
             return
-        if action == "add":
-            allow_user(target)
-            await update.message.reply_text(tr(uid, "admin_added", id=target), parse_mode="Markdown")
-        else:
-            deny_user(target)
-            await update.message.reply_text(tr(uid, "admin_removed", id=target), parse_mode="Markdown")
-        return
-    await update.message.reply_text(tr(uid, "admin_usage"), parse_mode="Markdown")
-
-
-async def on_mode_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    uid = q.from_user.id
-    if not is_allowed(uid):
-        await q.message.reply_text(tr(uid, "denied"))
+        status = await update.message.reply_text("send photo analyzing")
+        report = await analyze_match(parts[0].strip(), parts[1].strip(), status_msg=status)
+        await safe_edit(status, report)
         return
 
-    action = (q.data or "").removeprefix("mode:")
-    if action == "lang":
-        LANG[uid] = "ku" if LANG.get(uid, DEFAULT_LANG) == "en" else "en"
-        await safe_edit(q.message, tr(uid, "welcome"), reply_markup=main_menu_kb(uid))
-        return
+    if txt.startswith("/admin"):
+        if uid != ADMIN_ID:
+            await update.message.reply_text("Admin only.", reply_markup=bottom_kb())
+            return
+        args = txt.split()[1:]
+        if not args:
+            await update.message.reply_text("/admin add ID | /admin del ID | /admin list", reply_markup=bottom_kb())
+            return
+        action = args[0].lower()
+        if action == "list":
+            ids = list_allowed()
+            await update.message.reply_text("\n".join(str(i) for i in ids) or "Empty", reply_markup=bottom_kb())
+            return
+        if action in ("add", "del", "remove") and len(args) >= 2:
+            try:
+                target = int(args[1])
+            except ValueError:
+                await update.message.reply_text("Invalid ID.", reply_markup=bottom_kb())
+                return
+            if action == "add":
+                allow_user(target)
+                await update.message.reply_text(f"Added: {target}", reply_markup=bottom_kb())
+            else:
+                deny_user(target)
+                await update.message.reply_text(f"Removed: {target}", reply_markup=bottom_kb())
+            return
 
-    mode = action if action in ("auto", "stats", "odds") else "auto"
-    WAITING_FOR_PHOTO[uid] = mode
-    prompt_key = {"auto": "wait_auto", "stats": "wait_stats", "odds": "wait_odds"}[mode]
-    await safe_edit(q.message, tr(uid, prompt_key), reply_markup=main_menu_kb(uid))
+    await update.message.reply_text("Press *BET SPORT* below.", parse_mode="Markdown", reply_markup=bottom_kb())
 
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -829,11 +715,10 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     uid = update.effective_user.id
     if not OCR_AVAILABLE:
-        await update.message.reply_text(tr(uid, "ocr_missing"), parse_mode="Markdown")
+        await update.message.reply_text("Install pytesseract + pillow + tesseract-ocr", reply_markup=bottom_kb())
         return
 
-    mode = WAITING_FOR_PHOTO.get(uid, "auto")
-    status = await update.message.reply_text(tr(uid, "fetching"))
+    status = await update.message.reply_text("send photo analyzing")
     path = None
     try:
         photo = update.message.photo[-1]
@@ -843,9 +728,9 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         ocr = await asyncio.wait_for(asyncio.to_thread(run_ocr, path), timeout=70)
         home, away = _extract_teams(ocr or "")
-        report = await analyze_match(home, away, ocr or "", status_msg=status, mode=mode)
-        await safe_edit(status, report, reply_markup=main_menu_kb(uid))
-        WAITING_FOR_PHOTO[uid] = "auto"
+        report = await analyze_match(home, away, ocr or "", status_msg=status)
+        await safe_edit(status, report)
+        WAITING_FOR_PHOTO[uid] = False
     except Exception:
         log.exception("photo fail")
         try:
@@ -888,11 +773,9 @@ def main():
         .build()
     )
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("lang", lang_cmd))
-    app.add_handler(CommandHandler("admin", admin_cmd))
-    app.add_handler(CommandHandler("bet", bet_cmd))
-    app.add_handler(CallbackQueryHandler(on_mode_button, pattern="^mode:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    app.add_handler(CommandHandler("bet", text_handler))
+    app.add_handler(CommandHandler("admin", text_handler))
     app.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     log.info("Bot ready · admin=%s", ADMIN_ID)
     app.run_polling()
