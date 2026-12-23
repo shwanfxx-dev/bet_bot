@@ -7,9 +7,15 @@ from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "YOUR_OPENAI_API_KEY")
+XAI_API_KEY = os.getenv("XAI_API_KEY", "xai-2p3SYvrR7JFo1nthR1iube5DNT4xil2mWCvY5QwqGZw7QFvHoFlB53IxgR9YOwUaA8Wp6MtnQmP8nV4J")
 
-client = OpenAI(api_key=OPENAI_API_KEY)
+# بەکارهێنانی OpenAI SDK لەگەڵ endpointـی xAI (Grok)
+client = OpenAI(
+    api_key=XAI_API_KEY,
+    base_url="https://api.x.ai/v1",
+)
+
+GROK_MODEL = os.getenv("XAI_MODEL", "grok-3-mini")
 
 # فەرهەنگی وشە تایبەتەکان
 CUSTOM_GLOSSARY = {
@@ -42,7 +48,6 @@ def parse_srt(text: str) -> list[SubtitleBlock]:
         if len(lines) < 2:
             continue
 
-        # دۆزینەوەی دێڕی تایمکۆد
         timing_idx = 1 if "-->" in lines[1] else (0 if "-->" in lines[0] else -1)
         if timing_idx == -1:
             continue
@@ -79,7 +84,7 @@ def apply_pre_glossary(text: str) -> str:
 
 
 def translate_batch_to_sorani(lines: list[str]) -> list[str]:
-    """وەرگێڕانی کۆمەڵێک دێری ژێرنووس بۆ کوردی سۆرانی بە شێوازی فیلم"""
+    """وەرگێڕانی کۆمەڵێک دێری ژێرنووس بۆ کوردی سۆرانی بە Grok"""
     glossary_text = "\n".join(f'- "{k}" => "{v}"' for k, v in CUSTOM_GLOSSARY.items())
 
     prompt = (
@@ -96,12 +101,16 @@ def translate_batch_to_sorani(lines: list[str]) -> list[str]:
         + "\n".join(f"{i}|||{line}" for i, line in enumerate(lines))
     )
 
-    response = client.responses.create(
-        model="gpt-4o-mini",
-        input=prompt,
+    response = client.chat.completions.create(
+        model=GROK_MODEL,
+        messages=[
+            {"role": "system", "content": "You translate SRT movie subtitles into natural Sorani Kurdish."},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.3,
     )
 
-    output_text = (response.output_text or "").strip()
+    output_text = (response.choices[0].message.content or "").strip()
     translated_map: dict[int, str] = {}
 
     for raw_line in output_text.splitlines():
@@ -169,7 +178,7 @@ def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-    print("Bot is running...")
+    print("Bot is running with xAI Grok...")
     app.run_polling()
 
 
