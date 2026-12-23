@@ -1,7 +1,10 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -10,7 +13,10 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
 
-# فەرهەنگی وشە و جنێوەکان (بەبێ سانسۆر، لە پێش و پاش وەرگێڕان جێبەجێ دەکرێت)
+BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
+MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
+SEP = "\n<<<SRT_SEP>>>\n"
+
 CUSTOM_GLOSSARY = {
     "motherfucker": "قووەتی بە نەفرەت بیت",
     "motherfuckers": "قووەتی بە نەفرەت بن",
@@ -24,7 +30,6 @@ CUSTOM_GLOSSARY = {
     "idiot": "گەمژە",
 }
 
-# لیستی ناوی کەسەکان بۆ خستنە ناو “...”
 PERSON_NAMES = {
     "shwan", "شوان",
     "ali", "عەلی",
@@ -36,8 +41,9 @@ PERSON_NAMES = {
     "hemn", "هێمن",
 }
 
-# هێما قەدەغەکراوەکان لەناو ڕستەدا
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
+_CACHE_LOCK = threading.Lock()
+_TRANSLATION_CACHE: dict[str, str] = {}
 
 
 @dataclass
@@ -105,7 +111,6 @@ def wrap_person_names(text: str) -> str:
 
 
 def normalize_sorani_text(text: str) -> str:
-    """جوانترکردنی نووسینی کوردی سۆرانی"""
     t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
     replacements = [
         (r"\bئەوەی کە\b", "کە"),
@@ -132,59 +137,93 @@ def polish_sorani_text(text: str) -> str:
     return cleaned
 
 
-def translate_google_free(text: str, source_lang: str = "auto", target_lang: str = "ckb") -> str | None:
+def translate_google_batch(lines: list[str], source_lang: str = "auto", target_lang: str = "ckb") -> list[str] | None:
+    joined = SEP.join(lines)
     params = urllib.parse.urlencode({
         "client": "gtx",
         "sl": source_lang,
         "tl": target_lang,
         "dt": "t",
-        "q": text,
+        "q": joined,
     })
     url = f"https://translate.googleapis.com/translate_a/single?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, list) and data and isinstance(data[0], list):
-                return "".join(part[0] for part in data[0] if part and part[0]).strip()
+                translated_joined = "".join(part[0] for part in data[0] if part and part[0]).strip()
+                parts = re.split(r"\s*<<<\s*SRT_SEP\s*>>>\s*", translated_joined, flags=re.IGNORECASE)
+                if len(parts) == len(lines):
+                    return [p.strip() for p in parts]
     except Exception:
         return None
     return None
 
 
-def translate_mymemory_free(text: str, target_lang: str = "ckb-IQ") -> str | None:
+def translate_mymemory_line(line: str, target_lang: str = "ckb-IQ") -> str:
     params = urllib.parse.urlencode({
-        "q": text,
+        "q": line,
         "langpair": f"en|{target_lang}",
     })
     url = f"https://api.mymemory.translated.net/get?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             translated = (data.get("responseData") or {}).get("translatedText")
             if translated:
                 return translated.strip()
     except Exception:
-        return None
-    return None
+        pass
+    return line
 
 
-def translate_line_no_ai(line: str) -> str:
-    clean_line = " ".join(line.splitlines()).strip()
-    if not clean_line:
-        return ""
+def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    results: list[tuple[int, str]] = []
+    to_translate_indices: list[int] = []
+    to_translate_lines: list[str] = []
 
-    if re.search(r"[\u0600-\u06FF]", clean_line):
-        return polish_sorani_text(clean_line)
+    for orig_idx, raw_content in batch_items:
+        clean_line = " ".join(raw_content.splitlines()).strip()
+        if not clean_line:
+            results.append((orig_idx, ""))
+            continue
 
-    translated = translate_google_free(clean_line, source_lang="auto", target_lang="ckb")
-    if not translated:
-        translated = translate_mymemory_free(clean_line, target_lang="ckb-IQ")
-    if not translated:
-        translated = clean_line
+        if re.search(r"[\u0600-\u06FF]", clean_line):
+            results.append((orig_idx, polish_sorani_text(clean_line)))
+            continue
 
-    return polish_sorani_text(translated)
+        with _CACHE_LOCK:
+            cached = _TRANSLATION_CACHE.get(clean_line)
+
+        if cached is not None:
+            results.append((orig_idx, cached))
+        else:
+            to_translate_indices.append(orig_idx)
+            to_translate_lines.append(clean_line)
+
+    if to_translate_lines:
+        batch_translated = translate_google_batch(to_translate_lines)
+        if batch_translated is None:
+            # Fallback خێرا بە دابەشکردنی گرووپەکە بە دوو بەش
+            mid = len(to_translate_lines) // 2
+            if mid > 0:
+                left = translate_google_batch(to_translate_lines[:mid])
+                right = translate_google_batch(to_translate_lines[mid:])
+                if left is not None and right is not None:
+                    batch_translated = left + right
+
+        if batch_translated is None:
+            batch_translated = [translate_mymemory_line(line) for line in to_translate_lines]
+
+        for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
+            polished = polish_sorani_text(trans_line)
+            with _CACHE_LOCK:
+                _TRANSLATION_CACHE[src_line] = polished
+            results.append((orig_idx, polished))
+
+    return results
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -199,7 +238,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file to Sorani Kurdish...")
+    status_msg = await update.message.reply_text("Translating your .srt file (fast mode)...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -216,8 +255,30 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
                 return
 
-            for sub in subtitles:
-                sub.content = translate_line_no_ai(sub.content)
+            total = len(subtitles)
+            indexed_items = [(i, sub.content) for i, sub in enumerate(subtitles)]
+            batches = [indexed_items[i : i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
+
+            loop = asyncio.get_running_loop()
+            completed = 0
+            last_pct = -1
+
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                futures = [loop.run_in_executor(executor, translate_batch_worker, b) for b in batches]
+                for fut in asyncio.as_completed(futures):
+                    batch_res = await fut
+                    for idx, ku_text in batch_res:
+                        subtitles[idx].content = ku_text
+                    completed += len(batch_res)
+                    pct = int((completed / total) * 100)
+                    if pct >= last_pct + 15 or completed == total:
+                        last_pct = pct
+                        try:
+                            await status_msg.edit_text(
+                                f"Translating... {pct}% ({completed}/{total} lines)"
+                            )
+                        except Exception:
+                            pass
 
             srt_output = compose_srt(subtitles)
             with open(output_path, "w", encoding="utf-8") as f:
@@ -227,7 +288,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_document(
                     document=f,
                     filename=f"sorani_{doc.file_name}",
-                    caption="Done! Here is your Sorani Kurdish .srt file.",
+                    caption=f"Done! Translated {total} lines into Sorani Kurdish.",
                 )
 
         try:
@@ -248,7 +309,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (SRT translation only)...")
+    print("Bot is running (fast SRT translation mode)...")
     app.run_polling()
 
 
