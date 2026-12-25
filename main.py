@@ -17,28 +17,83 @@ BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
 SEP = "\n<<<SRT_SEP>>>\n"
 
-# فەرهەنگی جنێو و دەستەواژەکان (بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
+# ===================== فەرهەنگی دەستەواژە و جنێو (سروشتی) =====================
+# یەکەم جار دەستەواژە درێژەکان، پاشان وشە کورتەکان
 CUSTOM_GLOSSARY = {
+    # دەستەواژەی تەواو (گرنگترینەکان)
+    "leave me alone": "وازم لێبهێنە",
+    "leave him alone": "وازی لێبهێنە",
+    "leave her alone": "وازی لێبهێنە",
+    "get out of here": "لێرە دەربچۆ",
+    "get out": "دەربچۆ",
+    "go away": "بڕۆ",
+    "come on": "وەرە",
+    "come here": "وەرە ئێرە",
+    "what the hell": "چییە بەخوا",
+    "what the fuck": "چییە بەخوا",
+    "who the hell": "کێیە بەخوا",
+    "shut up": "بێدەنگ بە",
+    "shut the fuck up": "بێدەنگ بە بەخوا",
+    "i don't know": "نازانم",
+    "i don't care": "بەلام نییە",
+    "i love you": "خۆشم دەوێیت",
+    "i hate you": "ڕقم لێتە",
+    "i'm sorry": "ببورە",
+    "forgive me": "لێم ببورە",
+    "thank you": "سوپاس",
+    "you're welcome": "سەربنێ",
+    "good morning": "بەیانیت باش",
+    "good night": "شەوت باش",
+    "good luck": "بەختت باش بێت",
+    "take care": "ئاگات لە خۆت بێت",
+    "be careful": "ئاگادار بە",
+    "help me": "یارمەتیم بدە",
+    "kill him": "بیکوژە",
+    "kill her": "بیکوژە",
+    "i'll kill you": "دەتکوژم",
+    "i'll kill him": "دەیکوژم",
+    "i'll kill this bastard": "ئەم گەوادە دەکوژم",
+    "this bastard": "ئەم گەوادە",
+    "that bastard": "ئەو گەوادە",
+    "you bastard": "گەوادی تۆ",
     "son of a bitch": "کوڕی قەحپە",
     "sons of bitches": "کوڕانی قەحپە",
     "motherfucker": "بە نەفرەت بیت",
     "motherfuckers": "بە نەفرەت بن",
+    "you motherfucker": "بە نەفرەت بیت تۆ",
     "fucking": "بە نەفرەت",
-    "fuck": "قووەت",
+    "fuck you": "بە نەفرەت بیت",
+    "fuck off": "بڕۆ بە نەفرەت",
+    "fuck": "نەفرەت",
+    "the fuck": "بەخوا",
     "whore": "قەحپە",
     "slut": "سۆزانی",
     "bitch": "قەحپە",
     "bitches": "قەحپەکان",
-    "bastard": "حەرامزادە",
-    "bastards": "حەرامزادەکان",
+    "bastard": "گەواد",
+    "bastards": "گەوادەکان",
     "asshole": "قوونە",
+    "assholes": "قوونەکان",
     "idiot": "گەمژە",
     "moron": "گەمژە",
     "dumbass": "کەری گەمژە",
+    "stupid": "گەمژە",
     "shit": "پیسایی",
+    "damn": "نەفرەت",
+    "dammit": "نەفرەت",
+    "goddamn": "بەخوا",
+    "hell": "دۆزەخ",
+    "crap": "پیسایی",
+    "jerk": "گەمژە",
+    "loser": "دۆڕاو",
+    "coward": "ترسۆک",
+    "liar": "دەرۆزن",
+    "thief": "دز",
+    "killer": "کوژەر",
+    "murderer": "کوژەر",
 }
 
-# چاککردنی هەڵەی ح/هـ لە ناو و وشەکاندا (بۆ نموونە: حولیا -> هولیا)
+# چاککردنی هەڵەی ح/هـ و ناوەکان
 NAME_AND_WORD_FIXES = {
     "حولیا": "هولیا",
     "حوليا": "هولیا",
@@ -47,7 +102,37 @@ NAME_AND_WORD_FIXES = {
     "hulya": "هولیا",
 }
 
-FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
+# نموونەی دەستەواژەی سروشتی دوای وەرگێڕان (پۆست-پرۆسێس)
+POST_PHRASE_FIXES = [
+    # شێوازی سروشتی
+    (r"واز\s*لە\s*من\s*بهێنە", "وازم لێبهێنە"),
+    (r"واز\s*لێم\s*بهێنە", "وازم لێبهێنە"),
+    (r"لە\s*من\s*دوور\s*بکەوە", "وازم لێبهێنە"),
+    (r"من\s*تەنها\s*بهێڵە", "وازم لێبهێنە"),
+    (r"بەجێم\s*بهێڵە", "وازم لێبهێنە"),
+    (r"من\s*دەبێت\s*بیکوژم", "دەیکوژم"),
+    (r"من\s*دەیکوژم", "دەیکوژم"),
+    (r"ئەم\s*حەرامزادە", "ئەم گەوادە"),
+    (r"ئەم\s*حەرامزادەیە", "ئەم گەوادە"),
+    (r"ئەو\s*حەرامزادە", "ئەو گەوادە"),
+    (r"کوڕی\s*قەحپە", "کوڕی قەحپە"),
+    (r"بە\s*نەفرەت\s*بیت", "بە نەفرەت بیت"),
+    (r"بێدەنگ\s*بە", "بێدەنگ بە"),
+    (r"بۆ\s*چی", "بۆچی"),
+    (r"لە\s*سەر", "لەسەر"),
+    (r"لە\s*ناو", "لەناو"),
+    (r"بە\s*هۆی", "بەهۆی"),
+    (r"من\s*نازانم", "نازانم"),
+    (r"من\s*نامەوێت", "نامەوێت"),
+    (r"تۆ\s*نازانیت", "نازانیت"),
+    (r"من\s*دەبێت", "دەبێت"),
+    (r"تۆ\s*دەبێت", "دەبێت"),
+    (r"ئەوەی\s*کە", "کە"),
+    (r"گەرەک", "گەڕەک"),
+    (r"گەرەکم", "گەڕەکەم"),
+]
+
+FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…\"']+")
 _CACHE_LOCK = threading.Lock()
 _TRANSLATION_CACHE: dict[str, str] = {}
 
@@ -99,6 +184,7 @@ def compose_srt(blocks: list[SubtitleBlock]) -> str:
 
 
 def apply_glossary(text: str) -> str:
+    """جێگرتنەوەی دەستەواژە و جنێوەکان (لە درێژەوە بۆ کورت)"""
     result = text
     for eng_word in sorted(CUSTOM_GLOSSARY.keys(), key=len, reverse=True):
         ku_word = CUSTOM_GLOSSARY[eng_word]
@@ -112,6 +198,14 @@ def apply_name_and_word_fixes(text: str) -> str:
         right_form = NAME_AND_WORD_FIXES[wrong_form]
         result = re.sub(rf"\b{re.escape(wrong_form)}\b", right_form, result, flags=re.IGNORECASE)
     return result
+
+
+def apply_post_phrase_fixes(text: str) -> str:
+    """چاککردنی دەستەواژە دوای وەرگێڕان بۆ شێوازی سروشتی"""
+    t = text
+    for pat, rep in POST_PHRASE_FIXES:
+        t = re.sub(pat, rep, t, flags=re.IGNORECASE)
+    return t
 
 
 def normalize_sorani_text(text: str) -> str:
@@ -134,24 +228,40 @@ def normalize_sorani_text(text: str) -> str:
         (r"\bئەمە چییە\b", "ئەمە چییە"),
         (r"\bمن نامەوێت\b", "نامەوێت"),
         (r"\bتۆ نازانیت\b", "نازانیت"),
+        (r"\bمن نازانم\b", "نازانم"),
+        (r"\bدەبێت بیکوژم\b", "دەیکوژم"),
+        (r"\bدەبێت بیکوژیت\b", "دەیکوژیت"),
     ]
     for pat, rep in replacements:
         t = re.sub(pat, rep, t)
 
+    # ڕ → ڕ لە کۆتایی وشە
     t = re.sub(r"\b([ئ-ی]+)(ر)م\b", r"\1ڕم", t)
     t = apply_name_and_word_fixes(t)
     return t
 
 
 def polish_sorani_text(text: str) -> str:
-    with_glossary = apply_glossary(apply_name_and_word_fixes(text))
-    cleaned = FORBIDDEN_PUNCT_PATTERN.sub(" ", with_glossary)
-    cleaned = cleaned.replace('"', "").replace("'", "")
-    cleaned = normalize_sorani_text(cleaned)
-    cleaned = apply_glossary(cleaned)
-    cleaned = apply_name_and_word_fixes(cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    """پاککردنەوە و جوانکردنی دەقی کوردی"""
+    # یەکەم جار فەرهەنگ
+    t = apply_glossary(text)
+    t = apply_name_and_word_fixes(t)
+
+    # لابردنی خاڵبەندی زیادە (بۆ ژێرنووس باشترە)
+    t = FORBIDDEN_PUNCT_PATTERN.sub(" ", t)
+    t = t.replace('"', "").replace("'", "").replace("«", "").replace("»", "")
+
+    # نۆرمالایز
+    t = normalize_sorani_text(t)
+
+    # جارێکی تر فەرهەنگ + چاککردنی دەستەواژە
+    t = apply_glossary(t)
+    t = apply_post_phrase_fixes(t)
+    t = apply_name_and_word_fixes(t)
+
+    # پاککردنەوەی بۆشایی زیادە
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
 
 
 def translate_google_batch(lines: list[str], source_lang: str = "auto", target_lang: str = "ckb") -> list[str] | None:
@@ -207,8 +317,20 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             results.append((orig_idx, ""))
             continue
 
+        # ئەگەر پێشتر کوردی بوو، تەنها جوانی بکە
         if re.search(r"[\u0600-\u06FF]", clean_line):
             results.append((orig_idx, polish_sorani_text(clean_line)))
+            continue
+
+        # یەکەم جار فەرهەنگ جێبەجێ بکە (پێش وەرگێڕان)
+        pre_glossed = apply_glossary(clean_line)
+
+        # ئەگەر دوای فەرهەنگ تەواو کوردی بوو، چیتر مەینێرە بۆ گووگڵ
+        if re.search(r"[\u0600-\u06FF]", pre_glossed) and not re.search(r"[a-zA-Z]", pre_glossed):
+            polished = polish_sorani_text(pre_glossed)
+            with _CACHE_LOCK:
+                _TRANSLATION_CACHE[clean_line] = polished
+            results.append((orig_idx, polished))
             continue
 
         with _CACHE_LOCK:
@@ -218,7 +340,8 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             results.append((orig_idx, cached))
         else:
             to_translate_indices.append(orig_idx)
-            to_translate_lines.append(clean_line)
+            # ئەگەر فەرهەنگ بەشێکی گۆڕی، ئەوەی ماوەتەوە بنێرە
+            to_translate_lines.append(pre_glossed if pre_glossed != clean_line else clean_line)
 
     if to_translate_lines:
         batch_translated = translate_google_batch(to_translate_lines)
@@ -234,6 +357,7 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             batch_translated = [translate_mymemory_line(line) for line in to_translate_lines]
 
         for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
+            # جوانکردن دوای وەرگێڕان
             polished = polish_sorani_text(trans_line)
             with _CACHE_LOCK:
                 _TRANSLATION_CACHE[src_line] = polished
@@ -244,17 +368,19 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Please send an .srt file to translate the sentences into Kurdish."
+        "سڵاو! 👋\n\n"
+        "فایلێکی `.srt` بنێرە تا ژێرنووسەکەت بکەم بە **کوردی سۆرانی** بە شێوەیەکی سروشتی.\n\n"
+        "جنێو و دەستەواژەکانیش بە شێوازی کوردی جوان وەردەگێڕم."
     )
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
     if not doc or not (doc.file_name or "").lower().endswith(".srt"):
-        await update.message.reply_text("Please send a valid .srt file.")
+        await update.message.reply_text("تکایە فایلێکی دروستی `.srt` بنێرە.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file (fast mode)...")
+    status_msg = await update.message.reply_text("⏳ خەریکی وەرگێڕانم... تکایە چاوەڕوان بە.")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -268,7 +394,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 subtitles = parse_srt(f.read())
 
             if not subtitles:
-                await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
+                await status_msg.edit_text("نەتوانرا هیچ ژێرنووسێک لەم فایلە بخوێنرێتەوە.")
                 return
 
             total = len(subtitles)
@@ -291,7 +417,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         last_pct = pct
                         try:
                             await status_msg.edit_text(
-                                f"Translating... {pct}% ({completed}/{total} lines)"
+                                f"خەریکی وەرگێڕانم... {pct}% ({completed}/{total} ڕستە)"
                             )
                         except Exception:
                             pass
@@ -304,7 +430,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_document(
                     document=f,
                     filename=f"sorani_{doc.file_name}",
-                    caption=f"Done! Translated {total} lines into Sorani Kurdish.",
+                    caption=f"✅ تەواو بوو! {total} ڕستە کرا بە کوردی سۆرانی.",
                 )
 
         try:
@@ -313,7 +439,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
     except Exception as e:
-        await status_msg.edit_text(f"Translation failed: {e}")
+        await status_msg.edit_text(f"هەڵە ڕوویدا: {e}")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -325,7 +451,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (fast SRT translation mode)...")
+    print("بۆتەکە کار دەکات (وەرگێڕانی خێرا و سروشتی)...")
     app.run_polling()
 
 
