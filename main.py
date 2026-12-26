@@ -83,6 +83,14 @@ class SubtitleBlock:
     content: str
 
 
+@dataclass
+class TimedSegment:
+    start: float
+    end: float
+    text: str
+    words: list[tuple[float, float, str]]
+
+
 def parse_srt(text: str) -> list[SubtitleBlock]:
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
@@ -153,7 +161,7 @@ def detect_source_lang(text: str) -> str:
 
 
 def normalize_sorani_text(text: str) -> str:
-    t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    t = text.replace("ي", "ی").replace("ك", "ک").replace("ة", "ە").replace("ى", "ی").replace("\u200c", " ")
 
     replacements = [
         (r"\bلە\s+گەرەکم\b", "لە گەڕەکەم"),
@@ -174,6 +182,11 @@ def normalize_sorani_text(text: str) -> str:
         (r"\bوازم\s+لێ\s+بهێنە\b", "وازم لێبهێنە"),
         (r"\bمن\s+ئەم\s+گەوادە\s+دەکوژم\b", "ئەم گەوادە دەکوژم"),
         (r"\bئەم\s+گەوادە\s+دەکوژم\b", "ئەم گەوادە دەکوژم"),
+        (r"\bبۆ\s+ئەوەی\s+کە\b", "بۆ ئەوەی"),
+        (r"\bلە\s+بەر\s+ئەوەی\b", "لەبەر ئەوەی"),
+        (r"\bبە\s+شێوەیەک\s+کە\b", "بەو شێوەیەی"),
+        (r"\bزۆر\s+سوپاس\b", "زۆر سپاس"),
+        (r"\bئێستا\s+دەڕۆم\b", "ئێستا دەڕۆم"),
     ]
     for pat, rep in replacements:
         t = re.sub(pat, rep, t)
@@ -324,7 +337,7 @@ def load_wav_float32(wav_path: str) -> np.ndarray:
     return audio
 
 
-def transcribe_video_to_blocks(video_path: str, tmp_dir: str) -> list[SubtitleBlock]:
+def transcribe_video_segments(video_path: str, tmp_dir: str) -> list[TimedSegment]:
     wav_path = os.path.join(tmp_dir, "audio.wav")
     extract_audio_wav(video_path, wav_path)
 
@@ -339,64 +352,63 @@ def transcribe_video_to_blocks(video_path: str, tmp_dir: str) -> list[SubtitleBl
         word_timestamps=True,
     )
 
+    out: list[TimedSegment] = []
+    for seg in segments:
+        text = (seg.text or "").strip()
+        if not text:
+            continue
+        words: list[tuple[float, float, str]] = []
+        for w in seg.words or []:
+            w_text = (w.word or "").strip()
+            if w_text:
+                words.append((float(w.start), float(w.end), w_text))
+        out.append(TimedSegment(
+            start=float(seg.start),
+            end=float(seg.end),
+            text=text,
+            words=words,
+        ))
+    return out
+
+
+def segments_to_timed_blocks(segments: list[TimedSegment], translated_texts: list[str]) -> list[SubtitleBlock]:
     blocks: list[SubtitleBlock] = []
     prev_end = 0.0
 
-    for seg in segments:
-        words = list(seg.words or [])
-        if words:
-            chunk: list = []
-            for w in words:
-                w_text = (w.word or "").strip()
-                if not w_text:
-                    continue
-                # ئەگەر وەستانی نێوان دوو وشە زیاتر لە 0.75 چرکە بوو، گرووپەکە ببڕە
-                if chunk and (float(w.start) - float(chunk[-1].end)) > 0.75:
-                    start = max(float(chunk[0].start), prev_end)
-                    end = max(float(chunk[-1].end), start + 0.25)
-                    prev_end = end
-                    text = " ".join((x.word or "").strip() for x in chunk)
-                    blocks.append(SubtitleBlock(
-                        index=len(blocks) + 1,
-                        timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
-                        content=text,
-                    ))
-                    chunk = []
+    for seg, ku_text in zip(segments, translated_texts):
+        ku_words = ku_text.split()
+        if not ku_words:
+            continue
 
-                chunk.append(w)
-                if len(chunk) >= WORDS_PER_CHUNK:
-                    start = max(float(chunk[0].start), prev_end)
-                    end = max(float(chunk[-1].end), start + 0.25)
-                    prev_end = end
-                    text = " ".join((x.word or "").strip() for x in chunk)
-                    blocks.append(SubtitleBlock(
-                        index=len(blocks) + 1,
-                        timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
-                        content=text,
-                    ))
-                    chunk = []
+        if seg.words:
+            # دابەشکردنی دەقی سۆرانی بەسەر گرووپە کورتەکان بەپێی کاتی وشەکان
+            total_w = len(seg.words)
+            idx = 0
+            while idx < len(ku_words):
+                chunk_ku = ku_words[idx : idx + WORDS_PER_CHUNK]
+                w_start_idx = min(total_w - 1, int((idx / max(1, len(ku_words))) * total_w))
+                w_end_idx = min(total_w - 1, int(((idx + len(chunk_ku) - 1) / max(1, len(ku_words))) * total_w))
 
-            if chunk:
-                start = max(float(chunk[0].start), prev_end)
-                end = max(float(chunk[-1].end), start + 0.25)
+                start = max(seg.words[w_start_idx][0], prev_end)
+                end = max(seg.words[w_end_idx][1], start + 0.35)
+                if end - start > 3.5:
+                    end = start + 3.5
                 prev_end = end
-                text = " ".join((x.word or "").strip() for x in chunk)
+
                 blocks.append(SubtitleBlock(
                     index=len(blocks) + 1,
                     timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
-                    content=text,
+                    content=" ".join(chunk_ku),
                 ))
+                idx += WORDS_PER_CHUNK
         else:
-            text = (seg.text or "").strip()
-            if not text:
-                continue
-            start = max(float(seg.start), prev_end)
-            end = min(max(float(seg.end), start + 0.5), start + 2.5)
+            start = max(seg.start, prev_end)
+            end = min(max(seg.end, start + 0.5), start + 3.0)
             prev_end = end
             blocks.append(SubtitleBlock(
                 index=len(blocks) + 1,
                 timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
-                content=text,
+                content=ku_text,
             ))
 
     return blocks
@@ -433,10 +445,11 @@ def burn_srt_into_video(video_path: str, srt_path: str, out_video_path: str) -> 
         raise RuntimeError(proc.stderr.strip() or "ffmpeg failed to burn subtitles into video.")
 
 
-async def translate_blocks_fast(subtitles: list[SubtitleBlock], status_msg) -> None:
-    total = len(subtitles)
-    indexed_items = [(i, sub.content) for i, sub in enumerate(subtitles)]
+async def translate_lines_fast(lines: list[str], status_msg) -> list[str]:
+    total = len(lines)
+    indexed_items = [(i, line) for i, line in enumerate(lines)]
     batches = [indexed_items[i : i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
+    translated: list[str] = [""] * total
 
     loop = asyncio.get_running_loop()
     completed = 0
@@ -447,7 +460,7 @@ async def translate_blocks_fast(subtitles: list[SubtitleBlock], status_msg) -> N
         for fut in asyncio.as_completed(futures):
             batch_res = await fut
             for idx, ku_text in batch_res:
-                subtitles[idx].content = ku_text
+                translated[idx] = ku_text
             completed += len(batch_res)
             pct = int((completed / total) * 100)
             if pct >= last_pct + 15 or completed == total:
@@ -458,6 +471,8 @@ async def translate_blocks_fast(subtitles: list[SubtitleBlock], status_msg) -> N
                     )
                 except Exception:
                     pass
+
+    return translated
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -489,7 +504,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
                     return
 
-                await translate_blocks_fast(subtitles, status_msg)
+                translated_lines = await translate_lines_fast([s.content for s in subtitles], status_msg)
+                for sub, ku_text in zip(subtitles, translated_lines):
+                    sub.content = ku_text
 
                 srt_output = compose_srt(subtitles)
                 with open(output_path, "w", encoding="utf-8") as f:
@@ -528,18 +545,22 @@ async def _process_video_file(update: Update, media, file_name: str) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             input_video = os.path.join(tmp_dir, file_name)
             srt_path = os.path.join(tmp_dir, "sorani_subtitles.srt")
-            output_video = os.path.join(tmp_dir, f"subtitled_{file_name if file_name.lower().endswith('.mp4') else 'video.mp4'}")
+            output_video = os.path.join(
+                tmp_dir,
+                f"subtitled_{file_name if file_name.lower().endswith('.mp4') else 'video.mp4'}",
+            )
 
             tg_file = await media.get_file()
             await tg_file.download_to_drive(input_video)
 
-            subtitles = await asyncio.to_thread(transcribe_video_to_blocks, input_video, tmp_dir)
-            if not subtitles:
+            segments = await asyncio.to_thread(transcribe_video_segments, input_video, tmp_dir)
+            if not segments:
                 await status_msg.edit_text("No speech detected in this video.")
                 return
 
-            await status_msg.edit_text(f"Detected {len(subtitles)} chunks. Translating to Sorani Kurdish...")
-            await translate_blocks_fast(subtitles, status_msg)
+            await status_msg.edit_text(f"Detected {len(segments)} lines. Translating to Sorani Kurdish...")
+            translated_lines = await translate_lines_fast([s.text for s in segments], status_msg)
+            subtitles = segments_to_timed_blocks(segments, translated_lines)
 
             srt_output = compose_srt(subtitles)
             with open(srt_path, "w", encoding="utf-8") as f:
@@ -580,7 +601,7 @@ def main():
     app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION, handle_video))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (word-timed SRT + video burn mode)...")
+    print("Bot is running (sentence-translated word-timed SRT + video burn mode)...")
     app.run_polling()
 
 
