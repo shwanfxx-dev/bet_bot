@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import urllib.parse
@@ -15,6 +16,7 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH
 
 BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
+WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "small")
 SEP = "\n<<<SRT_SEP>>>\n"
 
 # فەرهەنگی جنێو و دەستەواژەکان (ئینگلیزی + تورکی، بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
@@ -63,6 +65,8 @@ TURKISH_CHARS_PATTERN = re.compile(r"[ğüşiöçĞÜŞİÖÇ]")
 
 _CACHE_LOCK = threading.Lock()
 _TRANSLATION_CACHE: dict[str, str] = {}
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_MODEL = None
 
 
 @dataclass
@@ -109,6 +113,14 @@ def compose_srt(blocks: list[SubtitleBlock]) -> str:
     for i, b in enumerate(blocks, start=1):
         out.append(f"{i}\n{b.timing}\n{b.content}")
     return "\n\n".join(out) + ("\n" if out else "")
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    ms = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1_000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
 def apply_glossary(text: str) -> str:
@@ -271,78 +283,215 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
     return results
 
 
+def get_whisper_model():
+    global _WHISPER_MODEL
+    with _WHISPER_LOCK:
+        if _WHISPER_MODEL is None:
+            from faster_whisper import WhisperModel
+            _WHISPER_MODEL = WhisperModel(WHISPER_MODEL_NAME, device="cpu", compute_type="int8")
+    return _WHISPER_MODEL
+
+
+def extract_audio_wav(video_path: str, wav_path: str) -> None:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        video_path,
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        wav_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "ffmpeg failed to extract audio.")
+
+
+def transcribe_video_to_blocks(video_path: str, tmp_dir: str) -> list[SubtitleBlock]:
+    wav_path = os.path.join(tmp_dir, "audio.wav")
+    extract_audio_wav(video_path, wav_path)
+
+    model = get_whisper_model()
+    segments, _ = model.transcribe(wav_path, vad_filter=True)
+
+    blocks: list[SubtitleBlock] = []
+    for idx, seg in enumerate(segments, start=1):
+        text = (seg.text or "").strip()
+        if not text:
+            continue
+        timing = f"{format_srt_timestamp(seg.start)} --> {format_srt_timestamp(seg.end)}"
+        blocks.append(SubtitleBlock(index=idx, timing=timing, content=text))
+    return blocks
+
+
+def burn_srt_into_video(video_path: str, srt_path: str, out_video_path: str) -> None:
+    # Escape path for ffmpeg subtitles filter
+    escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    style = (
+        "FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        video_path,
+        "-vf",
+        f"subtitles='{escaped_srt}':force_style='{style}'",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        out_video_path,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "ffmpeg failed to burn subtitles into video.")
+
+
+async def translate_blocks_fast(subtitles: list[SubtitleBlock], status_msg) -> None:
+    total = len(subtitles)
+    indexed_items = [(i, sub.content) for i, sub in enumerate(subtitles)]
+    batches = [indexed_items[i : i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
+
+    loop = asyncio.get_running_loop()
+    completed = 0
+    last_pct = -1
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = [loop.run_in_executor(executor, translate_batch_worker, b) for b in batches]
+        for fut in asyncio.as_completed(futures):
+            batch_res = await fut
+            for idx, ku_text in batch_res:
+                subtitles[idx].content = ku_text
+            completed += len(batch_res)
+            pct = int((completed / total) * 100)
+            if pct >= last_pct + 15 or completed == total:
+                last_pct = pct
+                try:
+                    await status_msg.edit_text(
+                        f"Translating... {pct}% ({completed}/{total} lines)"
+                    )
+                except Exception:
+                    pass
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Please send an .srt file to translate the sentences into Kurdish."
+        "Send an .srt file to translate it into Sorani Kurdish, or send a video to generate .srt and burn subtitles."
     )
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
-    if not doc or not (doc.file_name or "").lower().endswith(".srt"):
-        await update.message.reply_text("Please send a valid .srt file.")
+    if not doc:
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file (fast mode)...")
+    file_name = doc.file_name or "subtitle.srt"
+    if file_name.lower().endswith(".srt"):
+        status_msg = await update.message.reply_text("Translating your .srt file (fast mode)...")
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                input_path = os.path.join(tmp_dir, file_name)
+                output_path = os.path.join(tmp_dir, f"sorani_{file_name}")
 
+                tg_file = await doc.get_file()
+                await tg_file.download_to_drive(input_path)
+
+                with open(input_path, "r", encoding="utf-8-sig", errors="replace") as f:
+                    subtitles = parse_srt(f.read())
+
+                if not subtitles:
+                    await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
+                    return
+
+                await translate_blocks_fast(subtitles, status_msg)
+
+                srt_output = compose_srt(subtitles)
+                with open(output_path, "w", encoding="utf-8") as f:
+                    f.write(srt_output)
+
+                with open(output_path, "rb") as f:
+                    await update.message.reply_document(
+                        document=f,
+                        filename=f"sorani_{file_name}",
+                        caption=f"Done! Translated {len(subtitles)} lines into Sorani Kurdish.",
+                    )
+
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+        except Exception as e:
+            await status_msg.edit_text(f"Translation failed: {e}")
+    elif (doc.mime_type or "").startswith("video/"):
+        await _process_video_file(update, doc, file_name)
+    else:
+        await update.message.reply_text("Please send a valid .srt file or a video.")
+
+
+async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    media = update.message.video or update.message.animation
+    if not media:
+        return
+    file_name = getattr(media, "file_name", None) or "video.mp4"
+    await _process_video_file(update, media, file_name)
+
+
+async def _process_video_file(update: Update, media, file_name: str) -> None:
+    status_msg = await update.message.reply_text("Extracting speech from video...")
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            input_path = os.path.join(tmp_dir, doc.file_name)
-            output_path = os.path.join(tmp_dir, f"sorani_{doc.file_name}")
+            input_video = os.path.join(tmp_dir, file_name)
+            srt_path = os.path.join(tmp_dir, "sorani_subtitles.srt")
+            output_video = os.path.join(tmp_dir, f"subtitled_{file_name if file_name.lower().endswith('.mp4') else 'video.mp4'}")
 
-            tg_file = await doc.get_file()
-            await tg_file.download_to_drive(input_path)
+            tg_file = await media.get_file()
+            await tg_file.download_to_drive(input_video)
 
-            with open(input_path, "r", encoding="utf-8-sig", errors="replace") as f:
-                subtitles = parse_srt(f.read())
-
+            subtitles = await asyncio.to_thread(transcribe_video_to_blocks, input_video, tmp_dir)
             if not subtitles:
-                await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
+                await status_msg.edit_text("No speech detected in this video.")
                 return
 
-            total = len(subtitles)
-            indexed_items = [(i, sub.content) for i, sub in enumerate(subtitles)]
-            batches = [indexed_items[i : i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
-
-            loop = asyncio.get_running_loop()
-            completed = 0
-            last_pct = -1
-
-            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                futures = [loop.run_in_executor(executor, translate_batch_worker, b) for b in batches]
-                for fut in asyncio.as_completed(futures):
-                    batch_res = await fut
-                    for idx, ku_text in batch_res:
-                        subtitles[idx].content = ku_text
-                    completed += len(batch_res)
-                    pct = int((completed / total) * 100)
-                    if pct >= last_pct + 15 or completed == total:
-                        last_pct = pct
-                        try:
-                            await status_msg.edit_text(
-                                f"Translating... {pct}% ({completed}/{total} lines)"
-                            )
-                        except Exception:
-                            pass
+            await status_msg.edit_text(f"Detected {len(subtitles)} lines. Translating to Sorani Kurdish...")
+            await translate_blocks_fast(subtitles, status_msg)
 
             srt_output = compose_srt(subtitles)
-            with open(output_path, "w", encoding="utf-8") as f:
+            with open(srt_path, "w", encoding="utf-8") as f:
                 f.write(srt_output)
 
-            with open(output_path, "rb") as f:
+            await status_msg.edit_text("Burning Kurdish subtitles into video...")
+            await asyncio.to_thread(burn_srt_into_video, input_video, srt_path, output_video)
+
+            with open(srt_path, "rb") as sf:
                 await update.message.reply_document(
-                    document=f,
-                    filename=f"sorani_{doc.file_name}",
-                    caption=f"Done! Translated {total} lines into Sorani Kurdish.",
+                    document=sf,
+                    filename="sorani_subtitles.srt",
+                    caption="Generated Sorani Kurdish .srt file.",
+                )
+
+            with open(output_video, "rb") as vf:
+                await update.message.reply_video(
+                    video=vf,
+                    caption="Video with Sorani Kurdish subtitles.",
+                    supports_streaming=True,
                 )
 
         try:
             await status_msg.delete()
         except Exception:
             pass
-
     except Exception as e:
-        await status_msg.edit_text(f"Translation failed: {e}")
+        await status_msg.edit_text(f"Video processing failed: {e}")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -352,9 +501,10 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION, handle_video))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (fast SRT translation mode)...")
+    print("Bot is running (fast SRT + video transcription/burn mode)...")
     app.run_polling()
 
 
