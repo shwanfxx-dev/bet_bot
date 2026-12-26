@@ -17,7 +17,7 @@ BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
 SEP = "\n<<<SRT_SEP>>>\n"
 
-# فەرهەنگی جنێو و دەستەواژەکان (بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
+# فەرهەنگی جنێو و دەستەواژەکان (ئینگلیزی + تورکی، بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
 CUSTOM_GLOSSARY = {
     "son of a bitch": "کوڕی قەحپە",
     "sons of bitches": "کوڕانی قەحپە",
@@ -36,9 +36,20 @@ CUSTOM_GLOSSARY = {
     "moron": "گەمژە",
     "dumbass": "کەری گەمژە",
     "shit": "پیسایی",
+    # تورکی
+    "orospu çocuğu": "کوڕی قەحپە",
+    "orospu": "قەحپە",
+    "siktir git": "بڕۆ بە نەفرەت بیت",
+    "siktir": "بە نەفرەت",
+    "sik": "قووەت",
+    "piç": "حەرامزادە",
+    "göt": "قوونە",
+    "aptal": "گەمژە",
+    "salak": "گەمژە",
+    "bok": "پیسایی",
 }
 
-# چاککردنی هەڵەی ح/هـ لە ناو و وشەکاندا (بۆ نموونە: حولیا -> هولیا)
+# چاککردنی هەڵەی ح/هـ و شێوازی نووسینی ناو و وشەکان
 NAME_AND_WORD_FIXES = {
     "حولیا": "هولیا",
     "حوليا": "هولیا",
@@ -48,6 +59,8 @@ NAME_AND_WORD_FIXES = {
 }
 
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
+TURKISH_CHARS_PATTERN = re.compile(r"[ğüşiöçĞÜŞİÖÇ]")
+
 _CACHE_LOCK = threading.Lock()
 _TRANSLATION_CACHE: dict[str, str] = {}
 
@@ -114,6 +127,12 @@ def apply_name_and_word_fixes(text: str) -> str:
     return result
 
 
+def detect_source_lang(text: str) -> str:
+    if TURKISH_CHARS_PATTERN.search(text):
+        return "tr"
+    return "auto"
+
+
 def normalize_sorani_text(text: str) -> str:
     """چاککردنی ڕێنووس و داڕشتنی کوردی سۆرانی بۆ شێوازی سروشتی"""
     t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
@@ -158,7 +177,6 @@ def polish_sorani_text(text: str) -> str:
 
 
 def translate_google_batch(lines: list[str], source_lang: str = "auto", target_lang: str = "ckb") -> list[str] | None:
-    # پێش ناردن بۆ وەرگێڕ، جنێو و دەستەواژەکان جێبەجێ دەکەین تا سانسۆر نەکرێن
     prepared_lines = [apply_glossary(line) for line in lines]
     joined = SEP.join(prepared_lines)
     params = urllib.parse.urlencode({
@@ -183,11 +201,12 @@ def translate_google_batch(lines: list[str], source_lang: str = "auto", target_l
     return None
 
 
-def translate_mymemory_line(line: str, target_lang: str = "ckb-IQ") -> str:
+def translate_mymemory_line(line: str, source_lang: str = "en", target_lang: str = "ckb-IQ") -> str:
     prepared = apply_glossary(line)
+    src = "tr" if source_lang == "tr" else "en"
     params = urllib.parse.urlencode({
         "q": prepared,
-        "langpair": f"en|{target_lang}",
+        "langpair": f"{src}|{target_lang}",
     })
     url = f"https://api.mymemory.translated.net/get?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -227,17 +246,21 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             to_translate_lines.append(clean_line)
 
     if to_translate_lines:
-        batch_translated = translate_google_batch(to_translate_lines)
+        src_lang = detect_source_lang(" ".join(to_translate_lines))
+        batch_translated = translate_google_batch(to_translate_lines, source_lang="auto")
         if batch_translated is None:
             mid = len(to_translate_lines) // 2
             if mid > 0:
-                left = translate_google_batch(to_translate_lines[:mid])
-                right = translate_google_batch(to_translate_lines[mid:])
+                left = translate_google_batch(to_translate_lines[:mid], source_lang="auto")
+                right = translate_google_batch(to_translate_lines[mid:], source_lang="auto")
                 if left is not None and right is not None:
                     batch_translated = left + right
 
         if batch_translated is None:
-            batch_translated = [translate_mymemory_line(line) for line in to_translate_lines]
+            batch_translated = [
+                translate_mymemory_line(line, source_lang=src_lang)
+                for line in to_translate_lines
+            ]
 
         for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
             polished = polish_sorani_text(trans_line)
