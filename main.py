@@ -22,6 +22,7 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH
 BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
 WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "small")
+SUBTITLE_FONT = os.getenv("SUBTITLE_FONT", "DejaVu Sans")
 SEP = "\n<<<SRT_SEP>>>\n"
 
 # فەرهەنگی جنێو و دەستەواژەکان (ئینگلیزی + تورکی، بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
@@ -328,23 +329,36 @@ def transcribe_video_to_blocks(video_path: str, tmp_dir: str) -> list[SubtitleBl
 
     model = get_whisper_model()
     audio_data = load_wav_float32(wav_path)
-    segments, _ = model.transcribe(audio_data, vad_filter=True)
+    segments, _ = model.transcribe(
+        audio_data,
+        beam_size=5,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 350},
+        condition_on_previous_text=False,
+    )
 
     blocks: list[SubtitleBlock] = []
-    for idx, seg in enumerate(segments, start=1):
+    prev_end = 0.0
+    for seg in segments:
         text = (seg.text or "").strip()
         if not text:
             continue
-        timing = f"{format_srt_timestamp(seg.start)} --> {format_srt_timestamp(seg.end)}"
-        blocks.append(SubtitleBlock(index=idx, timing=timing, content=text))
+        start = max(float(seg.start), prev_end)
+        end = max(float(seg.end), start + 0.6)
+        if end - start > 4.5:
+            end = start + 4.5
+        prev_end = end
+        timing = f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}"
+        blocks.append(SubtitleBlock(index=len(blocks) + 1, timing=timing, content=text))
     return blocks
 
 
 def burn_srt_into_video(video_path: str, srt_path: str, out_video_path: str) -> None:
     escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     style = (
-        "FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,"
-        "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2"
+        f"FontName={SUBTITLE_FONT},FontSize=22,PrimaryColour=&H00FFFFFF,"
+        "BackColour=&H80000000,OutlineColour=&H00000000,"
+        "BorderStyle=3,Outline=1,Shadow=0,Alignment=2,MarginV=28"
     )
     cmd = [
         "ffmpeg",
@@ -352,13 +366,13 @@ def burn_srt_into_video(video_path: str, srt_path: str, out_video_path: str) -> 
         "-i",
         video_path,
         "-vf",
-        f"subtitles='{escaped_srt}':force_style='{style}'",
+        f"subtitles='{escaped_srt}':charenc=UTF-8:force_style='{style}'",
         "-c:v",
         "libx264",
         "-preset",
         "veryfast",
         "-crf",
-        "23",
+        "22",
         "-c:a",
         "aac",
         "-movflags",
