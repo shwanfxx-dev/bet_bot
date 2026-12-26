@@ -8,9 +8,14 @@ import tempfile
 import threading
 import urllib.parse
 import urllib.request
+import wave
 from dataclasses import dataclass
+import numpy as np
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
 
@@ -146,7 +151,6 @@ def detect_source_lang(text: str) -> str:
 
 
 def normalize_sorani_text(text: str) -> str:
-    """چاککردنی ڕێنووس و داڕشتنی کوردی سۆرانی بۆ شێوازی سروشتی"""
     t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
 
     replacements = [
@@ -302,6 +306,8 @@ def extract_audio_wav(video_path: str, wav_path: str) -> None:
         "1",
         "-ar",
         "16000",
+        "-sample_fmt",
+        "s16",
         wav_path,
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
@@ -309,12 +315,20 @@ def extract_audio_wav(video_path: str, wav_path: str) -> None:
         raise RuntimeError(proc.stderr.strip() or "ffmpeg failed to extract audio.")
 
 
+def load_wav_float32(wav_path: str) -> np.ndarray:
+    with wave.open(wav_path, "rb") as wf:
+        frames = wf.readframes(wf.getnframes())
+    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    return audio
+
+
 def transcribe_video_to_blocks(video_path: str, tmp_dir: str) -> list[SubtitleBlock]:
     wav_path = os.path.join(tmp_dir, "audio.wav")
     extract_audio_wav(video_path, wav_path)
 
     model = get_whisper_model()
-    segments, _ = model.transcribe(wav_path, vad_filter=True)
+    audio_data = load_wav_float32(wav_path)
+    segments, _ = model.transcribe(audio_data, vad_filter=True)
 
     blocks: list[SubtitleBlock] = []
     for idx, seg in enumerate(segments, start=1):
@@ -327,7 +341,6 @@ def transcribe_video_to_blocks(video_path: str, tmp_dir: str) -> list[SubtitleBl
 
 
 def burn_srt_into_video(video_path: str, srt_path: str, out_video_path: str) -> None:
-    # Escape path for ffmpeg subtitles filter
     escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     style = (
         "FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,"
