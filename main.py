@@ -23,6 +23,7 @@ BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
 WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "small")
 SUBTITLE_FONT = os.getenv("SUBTITLE_FONT", "DejaVu Sans")
+WORDS_PER_CHUNK = int(os.getenv("WORDS_PER_CHUNK", "4"))
 SEP = "\n<<<SRT_SEP>>>\n"
 
 # فەرهەنگی جنێو و دەستەواژەکان (ئینگلیزی + تورکی، بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
@@ -333,30 +334,78 @@ def transcribe_video_to_blocks(video_path: str, tmp_dir: str) -> list[SubtitleBl
         audio_data,
         beam_size=5,
         vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 350},
+        vad_parameters={"min_silence_duration_ms": 300},
         condition_on_previous_text=False,
+        word_timestamps=True,
     )
 
     blocks: list[SubtitleBlock] = []
     prev_end = 0.0
+
     for seg in segments:
-        text = (seg.text or "").strip()
-        if not text:
-            continue
-        start = max(float(seg.start), prev_end)
-        end = max(float(seg.end), start + 0.6)
-        if end - start > 4.5:
-            end = start + 4.5
-        prev_end = end
-        timing = f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}"
-        blocks.append(SubtitleBlock(index=len(blocks) + 1, timing=timing, content=text))
+        words = list(seg.words or [])
+        if words:
+            chunk: list = []
+            for w in words:
+                w_text = (w.word or "").strip()
+                if not w_text:
+                    continue
+                # ئەگەر وەستانی نێوان دوو وشە زیاتر لە 0.75 چرکە بوو، گرووپەکە ببڕە
+                if chunk and (float(w.start) - float(chunk[-1].end)) > 0.75:
+                    start = max(float(chunk[0].start), prev_end)
+                    end = max(float(chunk[-1].end), start + 0.25)
+                    prev_end = end
+                    text = " ".join((x.word or "").strip() for x in chunk)
+                    blocks.append(SubtitleBlock(
+                        index=len(blocks) + 1,
+                        timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
+                        content=text,
+                    ))
+                    chunk = []
+
+                chunk.append(w)
+                if len(chunk) >= WORDS_PER_CHUNK:
+                    start = max(float(chunk[0].start), prev_end)
+                    end = max(float(chunk[-1].end), start + 0.25)
+                    prev_end = end
+                    text = " ".join((x.word or "").strip() for x in chunk)
+                    blocks.append(SubtitleBlock(
+                        index=len(blocks) + 1,
+                        timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
+                        content=text,
+                    ))
+                    chunk = []
+
+            if chunk:
+                start = max(float(chunk[0].start), prev_end)
+                end = max(float(chunk[-1].end), start + 0.25)
+                prev_end = end
+                text = " ".join((x.word or "").strip() for x in chunk)
+                blocks.append(SubtitleBlock(
+                    index=len(blocks) + 1,
+                    timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
+                    content=text,
+                ))
+        else:
+            text = (seg.text or "").strip()
+            if not text:
+                continue
+            start = max(float(seg.start), prev_end)
+            end = min(max(float(seg.end), start + 0.5), start + 2.5)
+            prev_end = end
+            blocks.append(SubtitleBlock(
+                index=len(blocks) + 1,
+                timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
+                content=text,
+            ))
+
     return blocks
 
 
 def burn_srt_into_video(video_path: str, srt_path: str, out_video_path: str) -> None:
     escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     style = (
-        f"FontName={SUBTITLE_FONT},FontSize=22,PrimaryColour=&H00FFFFFF,"
+        f"FontName={SUBTITLE_FONT},FontSize=20,PrimaryColour=&H00FFFFFF,"
         "BackColour=&H80000000,OutlineColour=&H00000000,"
         "BorderStyle=3,Outline=1,Shadow=0,Alignment=2,MarginV=28"
     )
@@ -489,7 +538,7 @@ async def _process_video_file(update: Update, media, file_name: str) -> None:
                 await status_msg.edit_text("No speech detected in this video.")
                 return
 
-            await status_msg.edit_text(f"Detected {len(subtitles)} lines. Translating to Sorani Kurdish...")
+            await status_msg.edit_text(f"Detected {len(subtitles)} chunks. Translating to Sorani Kurdish...")
             await translate_blocks_fast(subtitles, status_msg)
 
             srt_output = compose_srt(subtitles)
@@ -531,7 +580,7 @@ def main():
     app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION, handle_video))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (fast SRT + video transcription/burn mode)...")
+    print("Bot is running (word-timed SRT + video burn mode)...")
     app.run_polling()
 
 
