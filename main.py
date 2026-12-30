@@ -5,25 +5,20 @@ import os
 import re
 import tempfile
 import threading
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
+from anthropic import Anthropic
+from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
-
-# API CLOUD AI (Anthropic Claude)
-ANTHROPIC_API_KEY = os.getenv(
-    "ANTHROPIC_API_KEY",
-    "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",
-)
-ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5")
-USE_CLOUD_AI = os.getenv("USE_CLOUD_AI", "1") == "1"
+load_dotenv()  # کلیلەکان لە فایلی .env دەخوێنێتەوە
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))  # 0 = هەموو کەس
+MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-5-5")
+client = Anthropic(max_retries=6)  # ANTHROPIC_API_KEY
 
 BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
-MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
-SEP = "\n<<<SRT_SEP>>>\n"
+MAX_WORKERS = int(os.getenv("SRT_WORKERS", "3"))
 
 # فەرهەنگی جنێو و دەستەواژەکان (بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
 CUSTOM_GLOSSARY = {
@@ -58,7 +53,6 @@ NAME_AND_WORD_FIXES = {
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
 _CACHE_LOCK = threading.Lock()
 _TRANSLATION_CACHE: dict[str, str] = {}
-_CLOUD_AI_DISABLED = False
 
 
 @dataclass
@@ -163,118 +157,31 @@ def polish_sorani_text(text: str) -> str:
     return cleaned
 
 
-def _extract_json_array(raw_text: str) -> list[str] | None:
-    text = raw_text.strip()
-    match = re.search(r"\[[\s\S]*\]", text)
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(0))
-        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
-            return [x.strip() for x in parsed]
-    except Exception:
-        return None
-    return None
-
-
-def translate_claude_batch(lines: list[str]) -> list[str] | None:
-    """وەرگێڕانی کۆمەڵە دێڕ بە Cloud AI (Anthropic Messages API)"""
-    global _CLOUD_AI_DISABLED
-    if not USE_CLOUD_AI or not ANTHROPIC_API_KEY or _CLOUD_AI_DISABLED:
-        return None
-
-    payload = {
-        "model": ANTHROPIC_MODEL,
-        "max_tokens": 4096,
-        "temperature": 0.2,
-        "system": (
-            "You are a professional SRT subtitle translator into natural Central Kurdish (Sorani, ckb). "
-            "Translate each item faithfully without censoring slang or profanity. "
-            "Return ONLY a valid JSON array of strings with the exact same length and order as the input."
-        ),
-        "messages": [
-            {
-                "role": "user",
-                "content": json.dumps(lines, ensure_ascii=False),
-            }
-        ],
-    }
-
-    headers = {
-        "Content-Type": "application/json",
-        "anthropic-version": "2023-06-01",
-    }
-    if ANTHROPIC_API_KEY.startswith("sk-ant-usr-"):
-        headers["Authorization"] = f"Bearer {ANTHROPIC_API_KEY}"
-    else:
-        headers["x-api-key"] = ANTHROPIC_API_KEY
-
-    req = urllib.request.Request(
-        "https://api.anthropic.com/v1/messages",
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
+def translate_claude(lines: list[str]) -> list[str]:
+    payload = {str(i): line for i, line in enumerate(lines)}
+    system = (
+        "Translate these movie subtitle lines into natural Central Kurdish (Sorani) "
+        "in Arabic script. Do not censor. Keep tags like <i>. "
+        "Use this glossary where it fits: "
+        + json.dumps(CUSTOM_GLOSSARY, ensure_ascii=False)
+        + ". Reply with only a JSON object using exactly the same keys."
     )
-
+    response = client.messages.create(
+        model=MODEL,
+        max_tokens=16000,
+        system=system,
+        messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+    )
+    out = "".join(b.text for b in response.content if b.type == "text")
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            blocks = data.get("content") or []
-            text_out = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
-            translated = _extract_json_array(text_out)
-            if translated and len(translated) == len(lines):
-                return translated
-    except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            with _CACHE_LOCK:
-                _CLOUD_AI_DISABLED = True
-            print(f"Cloud AI auth failed ({e.code}); falling back to Google/MyMemory.")
-    except Exception as e:
-        print(f"Cloud AI request error: {e}")
-
-    return None
-
-
-def translate_google_batch(lines: list[str], source_lang: str = "auto", target_lang: str = "ckb") -> list[str] | None:
-    joined = SEP.join(lines)
-    params = urllib.parse.urlencode({
-        "client": "gtx",
-        "sl": source_lang,
-        "tl": target_lang,
-        "dt": "t",
-        "q": joined,
-    })
-    url = f"https://translate.googleapis.com/translate_a/single?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, list) and data and isinstance(data[0], list):
-                translated_joined = "".join(part[0] for part in data[0] if part and part[0]).strip()
-                parts = re.split(r"\s*<<<\s*SRT_SEP\s*>>>\s*", translated_joined, flags=re.IGNORECASE)
-                if len(parts) == len(lines):
-                    return [p.strip() for p in parts]
-    except Exception:
-        return None
-    return None
-
-
-def translate_mymemory_line(line: str, target_lang: str = "ckb-IQ") -> str:
-    params = urllib.request.urlencode({
-        "q": line,
-        "langpair": f"en|{target_lang}",
-    })
-    url = f"https://api.mymemory.translated.net/get?{params}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            translated = (data.get("responseData") or {}).get("translatedText")
-            if translated:
-                return translated.strip()
-    except Exception:
-        pass
-    return line
+        data = json.loads(out[out.index("{") : out.rindex("}") + 1])
+        return [str(data[key]) for key in payload]
+    except (ValueError, KeyError):
+        # وەڵامی تێکچوو: بەشەکە دەکرێت بە دوو نیوە
+        if len(lines) == 1:
+            return lines
+        mid = len(lines) // 2
+        return translate_claude(lines[:mid]) + translate_claude(lines[mid:])
 
 
 def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -302,21 +209,7 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             to_translate_lines.append(clean_line)
 
     if to_translate_lines:
-        batch_translated = translate_claude_batch(to_translate_lines)
-
-        if batch_translated is None:
-            batch_translated = translate_google_batch(to_translate_lines)
-
-        if batch_translated is None:
-            mid = len(to_translate_lines) // 2
-            if mid > 0:
-                left = translate_google_batch(to_translate_lines[:mid])
-                right = translate_google_batch(to_translate_lines[mid:])
-                if left is not None and right is not None:
-                    batch_translated = left + right
-
-        if batch_translated is None:
-            batch_translated = [translate_mymemory_line(line) for line in to_translate_lines]
+        batch_translated = translate_claude(to_translate_lines)
 
         for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
             polished = polish_sorani_text(trans_line)
@@ -334,12 +227,14 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if ALLOWED_USER and update.effective_user.id != ALLOWED_USER:
+        return
     doc = update.message.document
     if not doc or not (doc.file_name or "").lower().endswith(".srt"):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file (Cloud AI + fast fallback)...")
+    status_msg = await update.message.reply_text("Translating your .srt file (fast mode)...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -410,7 +305,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (Cloud AI SRT translation mode)...")
+    print("Bot is running (fast SRT translation mode)...")
     app.run_polling()
 
 
