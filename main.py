@@ -17,9 +17,22 @@ ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-GROK_API_KEY = os.environ["GROK_API_KEY"].strip()
-GROK_BASE_URL = os.getenv("GROK_BASE_URL", "https://api.x.ai/v1").rstrip("/").strip()
-MODEL = os.getenv("GROK_MODEL", "grok-3-mini").strip()
+DEEPSEEK_API_KEY = (
+    os.getenv("DEEPSEEK_API_KEY") or os.getenv("GROK_API_KEY") or ""
+).strip()
+if not DEEPSEEK_API_KEY:
+    raise RuntimeError("DEEPSEEK_API_KEY is missing in .env / environment variables.")
+
+DEEPSEEK_BASE_URL = (
+    os.getenv("DEEPSEEK_BASE_URL")
+    or os.getenv("GROK_BASE_URL")
+    or "https://api.deepseek.com"
+).rstrip("/").strip()
+MODEL = (
+    os.getenv("DEEPSEEK_MODEL")
+    or os.getenv("GROK_MODEL")
+    or "deepseek-chat"
+).strip()
 ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))
 
 BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
@@ -146,7 +159,7 @@ def polish_sorani_text(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def translate_grok(lines: list[str]) -> list[str]:
+def translate_deepseek(lines: list[str]) -> list[str]:
     payload = {str(i): line for i, line in enumerate(lines)}
     system = (
         "Translate these movie subtitle lines into natural Central Kurdish (Sorani) "
@@ -159,20 +172,24 @@ def translate_grok(lines: list[str]) -> list[str]:
     )
     body = {
         "model": MODEL,
-        "max_tokens": 16000,
+        "max_tokens": 8192,
         "temperature": 0.2,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
     }
-    url = f"{GROK_BASE_URL}/chat/completions"
+    endpoint = (
+        f"{DEEPSEEK_BASE_URL}/chat/completions"
+        if DEEPSEEK_BASE_URL.endswith("/v1")
+        else f"{DEEPSEEK_BASE_URL}/v1/chat/completions"
+    )
     req = urllib.request.Request(
-        url,
+        endpoint,
         data=json.dumps(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {GROK_API_KEY}",
+            "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
         },
         method="POST",
     )
@@ -181,7 +198,7 @@ def translate_grok(lines: list[str]) -> list[str]:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Grok HTTP {e.code}: {err_body}") from e
+        raise RuntimeError(f"DeepSeek HTTP {e.code}: {err_body}") from e
 
     out = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
     try:
@@ -191,7 +208,7 @@ def translate_grok(lines: list[str]) -> list[str]:
         if len(lines) == 1:
             return lines
         mid = len(lines) // 2
-        return translate_grok(lines[:mid]) + translate_grok(lines[mid:])
+        return translate_deepseek(lines[:mid]) + translate_deepseek(lines[mid:])
 
 
 def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -216,7 +233,7 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             to_translate_lines.append(clean_line)
 
     if to_translate_lines:
-        batch_translated = translate_grok(to_translate_lines)
+        batch_translated = translate_deepseek(to_translate_lines)
         for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
             polished = polish_sorani_text(trans_line)
             with _CACHE_LOCK:
@@ -238,7 +255,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file (Grok AI mode)...")
+    status_msg = await update.message.reply_text("Translating your .srt file (DeepSeek AI mode)...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -307,7 +324,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print(f"Bot is running (Grok AI: {MODEL} @ {GROK_BASE_URL})...")
+    print(f"Bot is running (DeepSeek AI: {MODEL} @ {DEEPSEEK_BASE_URL})...")
     app.run_polling()
 
 
