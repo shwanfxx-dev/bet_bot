@@ -2,6 +2,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+from pathlib import Path
 import re
 import tempfile
 import threading
@@ -11,13 +12,15 @@ from openai import OpenAI
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
-load_dotenv()  # کلیلەکان لە فایلی .env دەخوێنێتەوە
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))  # 0 = هەموو کەس
+# خوێندنەوەی تەواوی کلیلەکان تەنها لە .env
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(dotenv_path=ENV_PATH, override=True)
 
-GROK_API_KEY = os.environ["GROK_API_KEY"]
-GROK_BASE_URL = os.getenv("GROK_BASE_URL", "https://api.x.ai/v1")
-MODEL = os.getenv("GROK_MODEL", "grok-3-mini")
+BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+GROK_API_KEY = os.environ["GROK_API_KEY"].strip()
+GROK_BASE_URL = os.getenv("GROK_BASE_URL", "https://api.x.ai/v1").strip()
+MODEL = os.getenv("GROK_MODEL", "grok-3-mini").strip()
+ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))  # 0 = هەموو کەس
 
 client = OpenAI(
     api_key=GROK_API_KEY,
@@ -317,7 +320,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (Grok AI SRT translation mode)...")
+    print(f"Bot is running (Grok AI: {MODEL} @ {GROK_BASE_URL})...")
     app.run_polling()
 
 
