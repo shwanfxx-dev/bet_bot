@@ -162,6 +162,8 @@ def translate_claude(lines: list[str]) -> list[str]:
     system = (
         "Translate these movie subtitle lines into natural Central Kurdish (Sorani) "
         "in Arabic script. Do not censor. Keep tags like <i>. "
+        "Always wrap every person name, city name and country name in “ ” "
+        "(for example “شوان” or “تورکیا”), with any Kurdish suffix outside the quotes. "
         "Use this glossary where it fits: "
         + json.dumps(CUSTOM_GLOSSARY, ensure_ascii=False)
         + ". Reply with only a JSON object using exactly the same keys."
