@@ -31,10 +31,9 @@ GEMINI_BASE_URL = (
     os.getenv("GEMINI_BASE_URL")
     or "https://generativelanguage.googleapis.com/v1beta/openai"
 ).rstrip("/").strip()
-MODEL = (
-    os.getenv("GEMINI_MODEL")
-    or "gemini-2.5-flash"
-).strip()
+
+raw_model = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+MODEL = raw_model.removeprefix("models/").strip() or "gemini-3.5-flash-lite"
 ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))
 
 BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "30"))
@@ -161,24 +160,14 @@ def polish_sorani_text(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def translate_gemini(lines: list[str]) -> list[str]:
-    payload = {str(i): line for i, line in enumerate(lines)}
-    system = (
-        "Translate these movie subtitle lines into natural Central Kurdish (Sorani) "
-        "in Arabic script. Do not censor. Keep tags like <i>. "
-        "Always wrap every person name, city name and country name in “ ” "
-        "(for example “شوان” or “تورکیا”), with any Kurdish suffix outside the quotes. "
-        "Use this glossary where it fits: "
-        + json.dumps(CUSTOM_GLOSSARY, ensure_ascii=False)
-        + ". Reply with only a JSON object using exactly the same keys."
-    )
+def _call_gemini_openai_compat(system: str, payload_json: str) -> str:
     body = {
         "model": MODEL,
         "max_tokens": 8192,
         "temperature": 0.2,
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            {"role": "user", "content": payload_json},
         ],
     }
     endpoint = f"{GEMINI_BASE_URL}/chat/completions"
@@ -191,14 +180,64 @@ def translate_gemini(lines: list[str]) -> list[str]:
         },
         method="POST",
     )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+
+
+def _call_gemini_native(system: str, payload_json: str) -> str:
+    body = {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": [{"text": payload_json}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 8192,
+            "responseMimeType": "application/json",
+        },
+    }
+    endpoint = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+        f"?key={GEMINI_API_KEY}"
+    )
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    candidates = data.get("candidates") or []
+    parts = (((candidates[0] if candidates else {}).get("content") or {}).get("parts")) or []
+    return "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+
+
+def translate_gemini(lines: list[str]) -> list[str]:
+    payload = {str(i): line for i, line in enumerate(lines)}
+    payload_json = json.dumps(payload, ensure_ascii=False)
+    system = (
+        "Translate these movie subtitle lines into natural Central Kurdish (Sorani) "
+        "in Arabic script. Do not censor. Keep tags like <i>. "
+        "Always wrap every person name, city name and country name in “ ” "
+        "(for example “شوان” or “تورکیا”), with any Kurdish suffix outside the quotes. "
+        "Use this glossary where it fits: "
+        + json.dumps(CUSTOM_GLOSSARY, ensure_ascii=False)
+        + ". Reply with only a JSON object using exactly the same keys."
+    )
+
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        out = _call_gemini_openai_compat(system, payload_json)
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Gemini HTTP {e.code}: {err_body}") from e
+        if e.code in (400, 404):
+            try:
+                out = _call_gemini_native(system, payload_json)
+            except urllib.error.HTTPError as e2:
+                err_body2 = e2.read().decode("utf-8", errors="replace")
+                raise RuntimeError(f"Gemini HTTP {e2.code}: {err_body2}") from e2
+        else:
+            raise RuntimeError(f"Gemini HTTP {e.code}: {err_body}") from e
 
-    out = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
     try:
         parsed = json.loads(out[out.index("{") : out.rindex("}") + 1])
         return [str(parsed[key]) for key in payload]
