@@ -6,32 +6,25 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from dotenv import load_dotenv
-from openai import OpenAI
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
-# خوێندنەوەی تەواوی کلیلەکان تەنها لە .env
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
 GROK_API_KEY = os.environ["GROK_API_KEY"].strip()
-GROK_BASE_URL = os.getenv("GROK_BASE_URL", "https://api.x.ai/v1").strip()
+GROK_BASE_URL = os.getenv("GROK_BASE_URL", "https://api.x.ai/v1").rstrip("/").strip()
 MODEL = os.getenv("GROK_MODEL", "grok-3-mini").strip()
-ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))  # 0 = هەموو کەس
-
-client = OpenAI(
-    api_key=GROK_API_KEY,
-    base_url=GROK_BASE_URL,
-    max_retries=6,
-)
+ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))
 
 BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "3"))
 
-# فەرهەنگی جنێو و دەستەواژەکان (بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
 CUSTOM_GLOSSARY = {
     "son of a bitch": "کوڕی قەحپە",
     "sons of bitches": "کوڕانی قەحپە",
@@ -52,7 +45,6 @@ CUSTOM_GLOSSARY = {
     "shit": "پیسایی",
 }
 
-# چاککردنی هەڵەی ح/هـ لە ناو و وشەکاندا (بۆ نموونە: حولیا -> هولیا)
 NAME_AND_WORD_FIXES = {
     "حولیا": "هولیا",
     "حوليا": "هولیا",
@@ -77,38 +69,29 @@ def parse_srt(text: str) -> list[SubtitleBlock]:
     text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return []
-
     raw_blocks = re.split(r"\n\s*\n+", text)
     blocks: list[SubtitleBlock] = []
-
     for i, raw in enumerate(raw_blocks, start=1):
         lines = [line.rstrip() for line in raw.split("\n") if line.strip() != ""]
         if len(lines) < 2:
             continue
-
         timing_idx = 1 if "-->" in lines[1] else (0 if "-->" in lines[0] else -1)
         if timing_idx == -1:
             continue
-
         timing = lines[timing_idx].strip()
         content = "\n".join(lines[timing_idx + 1 :]).strip()
-
         idx = i
         if timing_idx == 1:
             try:
                 idx = int(lines[0].strip())
             except ValueError:
                 idx = i
-
         blocks.append(SubtitleBlock(index=idx, timing=timing, content=content))
-
     return blocks
 
 
 def compose_srt(blocks: list[SubtitleBlock]) -> str:
-    out = []
-    for i, b in enumerate(blocks, start=1):
-        out.append(f"{i}\n{b.timing}\n{b.content}")
+    out = [f"{i}\n{b.timing}\n{b.content}" for i, b in enumerate(blocks, start=1)]
     return "\n\n".join(out) + ("\n" if out else "")
 
 
@@ -129,9 +112,7 @@ def apply_name_and_word_fixes(text: str) -> str:
 
 
 def normalize_sorani_text(text: str) -> str:
-    """چاککردنی ڕێنووس و دەستەواژەی کوردی سۆرانی"""
     t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
-
     replacements = [
         (r"\bلە\s+گەرەکم\b", "لە گەڕەکەم"),
         (r"\bلە\s+گەڕەکم\b", "لە گەڕەکەم"),
@@ -151,10 +132,8 @@ def normalize_sorani_text(text: str) -> str:
     ]
     for pat, rep in replacements:
         t = re.sub(pat, rep, t)
-
     t = re.sub(r"\b([ئ-ی]+)(ر)م\b", r"\1ڕم", t)
-    t = apply_name_and_word_fixes(t)
-    return t
+    return apply_name_and_word_fixes(t)
 
 
 def polish_sorani_text(text: str) -> str:
@@ -164,8 +143,7 @@ def polish_sorani_text(text: str) -> str:
     cleaned = normalize_sorani_text(cleaned)
     cleaned = apply_glossary(cleaned)
     cleaned = apply_name_and_word_fixes(cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def translate_grok(lines: list[str]) -> list[str]:
@@ -179,19 +157,36 @@ def translate_grok(lines: list[str]) -> list[str]:
         + json.dumps(CUSTOM_GLOSSARY, ensure_ascii=False)
         + ". Reply with only a JSON object using exactly the same keys."
     )
-    response = client.chat.completions.create(
-        model=MODEL,
-        max_tokens=16000,
-        temperature=0.2,
-        messages=[
+    body = {
+        "model": MODEL,
+        "max_tokens": 16000,
+        "temperature": 0.2,
+        "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
+    }
+    url = f"{GROK_BASE_URL}/chat/completions"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {GROK_API_KEY}",
+        },
+        method="POST",
     )
-    out = response.choices[0].message.content or ""
     try:
-        data = json.loads(out[out.index("{") : out.rindex("}") + 1])
-        return [str(data[key]) for key in payload]
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Grok HTTP {e.code}: {err_body}") from e
+
+    out = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
+    try:
+        parsed = json.loads(out[out.index("{") : out.rindex("}") + 1])
+        return [str(parsed[key]) for key in payload]
     except (ValueError, KeyError, json.JSONDecodeError):
         if len(lines) == 1:
             return lines
@@ -209,14 +204,11 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
         if not clean_line:
             results.append((orig_idx, ""))
             continue
-
         if re.search(r"[\u0600-\u06FF]", clean_line):
             results.append((orig_idx, polish_sorani_text(clean_line)))
             continue
-
         with _CACHE_LOCK:
             cached = _TRANSLATION_CACHE.get(clean_line)
-
         if cached is not None:
             results.append((orig_idx, cached))
         else:
@@ -225,7 +217,6 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
 
     if to_translate_lines:
         batch_translated = translate_grok(to_translate_lines)
-
         for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
             polished = polish_sorani_text(trans_line)
             with _CACHE_LOCK:
@@ -236,9 +227,7 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Please send an .srt file to translate the sentences into Kurdish."
-    )
+    await update.message.reply_text("Please send an .srt file to translate the sentences into Kurdish.")
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -285,9 +274,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if pct >= last_pct + 15 or completed == total:
                         last_pct = pct
                         try:
-                            await status_msg.edit_text(
-                                f"Translating... {pct}% ({completed}/{total} lines)"
-                            )
+                            await status_msg.edit_text(f"Translating... {pct}% ({completed}/{total} lines)")
                         except Exception:
                             pass
 
