@@ -6,16 +6,24 @@ import re
 import tempfile
 import threading
 from dataclasses import dataclass
-from anthropic import Anthropic
 from dotenv import load_dotenv
+from openai import OpenAI
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
 load_dotenv()  # کلیلەکان لە فایلی .env دەخوێنێتەوە
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))  # 0 = هەموو کەس
-MODEL = os.getenv("CLAUDE_MODEL", "claude-haiku-5-5")
-client = Anthropic(max_retries=6)  # ANTHROPIC_API_KEY
+
+GROK_API_KEY = os.environ["GROK_API_KEY"]
+GROK_BASE_URL = os.getenv("GROK_BASE_URL", "https://api.x.ai/v1")
+MODEL = os.getenv("GROK_MODEL", "grok-3-mini")
+
+client = OpenAI(
+    api_key=GROK_API_KEY,
+    base_url=GROK_BASE_URL,
+    max_retries=6,
+)
 
 BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "3"))
@@ -157,7 +165,7 @@ def polish_sorani_text(text: str) -> str:
     return cleaned
 
 
-def translate_claude(lines: list[str]) -> list[str]:
+def translate_grok(lines: list[str]) -> list[str]:
     payload = {str(i): line for i, line in enumerate(lines)}
     system = (
         "Translate these movie subtitle lines into natural Central Kurdish (Sorani) "
@@ -168,22 +176,24 @@ def translate_claude(lines: list[str]) -> list[str]:
         + json.dumps(CUSTOM_GLOSSARY, ensure_ascii=False)
         + ". Reply with only a JSON object using exactly the same keys."
     )
-    response = client.messages.create(
+    response = client.chat.completions.create(
         model=MODEL,
         max_tokens=16000,
-        system=system,
-        messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+        temperature=0.2,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+        ],
     )
-    out = "".join(b.text for b in response.content if b.type == "text")
+    out = response.choices[0].message.content or ""
     try:
         data = json.loads(out[out.index("{") : out.rindex("}") + 1])
         return [str(data[key]) for key in payload]
-    except (ValueError, KeyError):
-        # وەڵامی تێکچوو: بەشەکە دەکرێت بە دوو نیوە
+    except (ValueError, KeyError, json.JSONDecodeError):
         if len(lines) == 1:
             return lines
         mid = len(lines) // 2
-        return translate_claude(lines[:mid]) + translate_claude(lines[mid:])
+        return translate_grok(lines[:mid]) + translate_grok(lines[mid:])
 
 
 def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -211,7 +221,7 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             to_translate_lines.append(clean_line)
 
     if to_translate_lines:
-        batch_translated = translate_claude(to_translate_lines)
+        batch_translated = translate_grok(to_translate_lines)
 
         for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
             polished = polish_sorani_text(trans_line)
@@ -236,7 +246,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file (fast mode)...")
+    status_msg = await update.message.reply_text("Translating your .srt file (Grok AI mode)...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -307,7 +317,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (fast SRT translation mode)...")
+    print("Bot is running (Grok AI SRT translation mode)...")
     app.run_polling()
 
 
