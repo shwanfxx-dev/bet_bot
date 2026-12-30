@@ -17,26 +17,28 @@ ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-DEEPSEEK_API_KEY = (
-    os.getenv("DEEPSEEK_API_KEY") or os.getenv("GROK_API_KEY") or ""
+GEMINI_API_KEY = (
+    os.getenv("GEMINI_API_KEY")
+    or os.getenv("GOOGLE_API_KEY")
+    or os.getenv("DEEPSEEK_API_KEY")
+    or os.getenv("GROK_API_KEY")
+    or ""
 ).strip()
-if not DEEPSEEK_API_KEY:
-    raise RuntimeError("DEEPSEEK_API_KEY is missing in .env / environment variables.")
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY is missing in .env / environment variables.")
 
-DEEPSEEK_BASE_URL = (
-    os.getenv("DEEPSEEK_BASE_URL")
-    or os.getenv("GROK_BASE_URL")
-    or "https://api.deepseek.com"
+GEMINI_BASE_URL = (
+    os.getenv("GEMINI_BASE_URL")
+    or "https://generativelanguage.googleapis.com/v1beta/openai"
 ).rstrip("/").strip()
 MODEL = (
-    os.getenv("DEEPSEEK_MODEL")
-    or os.getenv("GROK_MODEL")
-    or "deepseek-chat"
+    os.getenv("GEMINI_MODEL")
+    or "gemini-2.5-flash"
 ).strip()
 ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))
 
-BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
-MAX_WORKERS = int(os.getenv("SRT_WORKERS", "3"))
+BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "30"))
+MAX_WORKERS = int(os.getenv("SRT_WORKERS", "2"))
 
 CUSTOM_GLOSSARY = {
     "son of a bitch": "کوڕی قەحپە",
@@ -159,7 +161,7 @@ def polish_sorani_text(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-def translate_deepseek(lines: list[str]) -> list[str]:
+def translate_gemini(lines: list[str]) -> list[str]:
     payload = {str(i): line for i, line in enumerate(lines)}
     system = (
         "Translate these movie subtitle lines into natural Central Kurdish (Sorani) "
@@ -179,17 +181,13 @@ def translate_deepseek(lines: list[str]) -> list[str]:
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ],
     }
-    endpoint = (
-        f"{DEEPSEEK_BASE_URL}/chat/completions"
-        if DEEPSEEK_BASE_URL.endswith("/v1")
-        else f"{DEEPSEEK_BASE_URL}/v1/chat/completions"
-    )
+    endpoint = f"{GEMINI_BASE_URL}/chat/completions"
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(body).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+            "Authorization": f"Bearer {GEMINI_API_KEY}",
         },
         method="POST",
     )
@@ -198,7 +196,7 @@ def translate_deepseek(lines: list[str]) -> list[str]:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"DeepSeek HTTP {e.code}: {err_body}") from e
+        raise RuntimeError(f"Gemini HTTP {e.code}: {err_body}") from e
 
     out = (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
     try:
@@ -208,7 +206,7 @@ def translate_deepseek(lines: list[str]) -> list[str]:
         if len(lines) == 1:
             return lines
         mid = len(lines) // 2
-        return translate_deepseek(lines[:mid]) + translate_deepseek(lines[mid:])
+        return translate_gemini(lines[:mid]) + translate_gemini(lines[mid:])
 
 
 def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -233,7 +231,7 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             to_translate_lines.append(clean_line)
 
     if to_translate_lines:
-        batch_translated = translate_deepseek(to_translate_lines)
+        batch_translated = translate_gemini(to_translate_lines)
         for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
             polished = polish_sorani_text(trans_line)
             with _CACHE_LOCK:
@@ -255,7 +253,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file (DeepSeek AI mode)...")
+    status_msg = await update.message.reply_text("Translating your .srt file (Gemini AI mode)...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -324,7 +322,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print(f"Bot is running (DeepSeek AI: {MODEL} @ {DEEPSEEK_BASE_URL})...")
+    print(f"Bot is running (Gemini AI: {MODEL} @ {GEMINI_BASE_URL})...")
     app.run_polling()
 
 
