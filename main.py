@@ -3,30 +3,29 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
-import subprocess
 import tempfile
 import threading
 import urllib.parse
 import urllib.request
-import wave
 from dataclasses import dataclass
-import numpy as np
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 
-os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "8718142315:AAGC6HJIohd61szN8LFzKSPH1rtz5-12iUg")
+
+# API CLOUD AI (Anthropic Claude)
+ANTHROPIC_API_KEY = os.getenv(
+    "ANTHROPIC_API_KEY",
+    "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",
+)
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5")
+USE_CLOUD_AI = os.getenv("USE_CLOUD_AI", "1") == "1"
 
 BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
-WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "small")
-SUBTITLE_FONT = os.getenv("SUBTITLE_FONT", "DejaVu Sans")
-WORDS_PER_CHUNK = int(os.getenv("WORDS_PER_CHUNK", "4"))
 SEP = "\n<<<SRT_SEP>>>\n"
 
-# فەرهەنگی جنێو و دەستەواژەکان (ئینگلیزی + تورکی، بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
+# فەرهەنگی جنێو و دەستەواژەکان (بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
 CUSTOM_GLOSSARY = {
     "son of a bitch": "کوڕی قەحپە",
     "sons of bitches": "کوڕانی قەحپە",
@@ -38,27 +37,16 @@ CUSTOM_GLOSSARY = {
     "slut": "سۆزانی",
     "bitch": "قەحپە",
     "bitches": "قەحپەکان",
-    "bastard": "گەواد",
-    "bastards": "گەوادەکان",
+    "bastard": "حەرامزادە",
+    "bastards": "حەرامزادەکان",
     "asshole": "قوونە",
     "idiot": "گەمژە",
     "moron": "گەمژە",
     "dumbass": "کەری گەمژە",
     "shit": "پیسایی",
-    # تورکی
-    "orospu çocuğu": "کوڕی قەحپە",
-    "orospu": "قەحپە",
-    "siktir git": "بڕۆ بە نەفرەت بیت",
-    "siktir": "بە نەفرەت",
-    "sik": "قووەت",
-    "piç": "حەرامزادە",
-    "göt": "قوونە",
-    "aptal": "گەمژە",
-    "salak": "گەمژە",
-    "bok": "پیسایی",
 }
 
-# چاککردنی هەڵەی ح/هـ و شێوازی نووسینی ناو و وشەکان
+# چاککردنی هەڵەی ح/هـ لە ناو و وشەکاندا (بۆ نموونە: حولیا -> هولیا)
 NAME_AND_WORD_FIXES = {
     "حولیا": "هولیا",
     "حوليا": "هولیا",
@@ -68,12 +56,9 @@ NAME_AND_WORD_FIXES = {
 }
 
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
-TURKISH_CHARS_PATTERN = re.compile(r"[ğüşiöçĞÜŞİÖÇ]")
-
 _CACHE_LOCK = threading.Lock()
 _TRANSLATION_CACHE: dict[str, str] = {}
-_WHISPER_LOCK = threading.Lock()
-_WHISPER_MODEL = None
+_CLOUD_AI_DISABLED = False
 
 
 @dataclass
@@ -81,14 +66,6 @@ class SubtitleBlock:
     index: int
     timing: str
     content: str
-
-
-@dataclass
-class TimedSegment:
-    start: float
-    end: float
-    text: str
-    words: list[tuple[float, float, str]]
 
 
 def parse_srt(text: str) -> list[SubtitleBlock]:
@@ -130,14 +107,6 @@ def compose_srt(blocks: list[SubtitleBlock]) -> str:
     return "\n\n".join(out) + ("\n" if out else "")
 
 
-def format_srt_timestamp(seconds: float) -> str:
-    ms = max(0, int(round(seconds * 1000)))
-    hours, rem = divmod(ms, 3_600_000)
-    minutes, rem = divmod(rem, 60_000)
-    secs, millis = divmod(rem, 1_000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
-
-
 def apply_glossary(text: str) -> str:
     result = text
     for eng_word in sorted(CUSTOM_GLOSSARY.keys(), key=len, reverse=True):
@@ -154,14 +123,9 @@ def apply_name_and_word_fixes(text: str) -> str:
     return result
 
 
-def detect_source_lang(text: str) -> str:
-    if TURKISH_CHARS_PATTERN.search(text):
-        return "tr"
-    return "auto"
-
-
 def normalize_sorani_text(text: str) -> str:
-    t = text.replace("ي", "ی").replace("ك", "ک").replace("ة", "ە").replace("ى", "ی").replace("\u200c", " ")
+    """چاککردنی ڕێنووس و دەستەواژەی کوردی سۆرانی"""
+    t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
 
     replacements = [
         (r"\bلە\s+گەرەکم\b", "لە گەڕەکەم"),
@@ -179,14 +143,6 @@ def normalize_sorani_text(text: str) -> str:
         (r"\bئەمە چییە\b", "ئەمە چییە"),
         (r"\bمن نامەوێت\b", "نامەوێت"),
         (r"\bتۆ نازانیت\b", "نازانیت"),
-        (r"\bوازم\s+لێ\s+بهێنە\b", "وازم لێبهێنە"),
-        (r"\bمن\s+ئەم\s+گەوادە\s+دەکوژم\b", "ئەم گەوادە دەکوژم"),
-        (r"\bئەم\s+گەوادە\s+دەکوژم\b", "ئەم گەوادە دەکوژم"),
-        (r"\bبۆ\s+ئەوەی\s+کە\b", "بۆ ئەوەی"),
-        (r"\bلە\s+بەر\s+ئەوەی\b", "لەبەر ئەوەی"),
-        (r"\bبە\s+شێوەیەک\s+کە\b", "بەو شێوەیەی"),
-        (r"\bزۆر\s+سوپاس\b", "زۆر سپاس"),
-        (r"\bئێستا\s+دەڕۆم\b", "ئێستا دەڕۆم"),
     ]
     for pat, rep in replacements:
         t = re.sub(pat, rep, t)
@@ -207,9 +163,80 @@ def polish_sorani_text(text: str) -> str:
     return cleaned
 
 
+def _extract_json_array(raw_text: str) -> list[str] | None:
+    text = raw_text.strip()
+    match = re.search(r"\[[\s\S]*\]", text)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group(0))
+        if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+            return [x.strip() for x in parsed]
+    except Exception:
+        return None
+    return None
+
+
+def translate_claude_batch(lines: list[str]) -> list[str] | None:
+    """وەرگێڕانی کۆمەڵە دێڕ بە Cloud AI (Anthropic Messages API)"""
+    global _CLOUD_AI_DISABLED
+    if not USE_CLOUD_AI or not ANTHROPIC_API_KEY or _CLOUD_AI_DISABLED:
+        return None
+
+    payload = {
+        "model": ANTHROPIC_MODEL,
+        "max_tokens": 4096,
+        "temperature": 0.2,
+        "system": (
+            "You are a professional SRT subtitle translator into natural Central Kurdish (Sorani, ckb). "
+            "Translate each item faithfully without censoring slang or profanity. "
+            "Return ONLY a valid JSON array of strings with the exact same length and order as the input."
+        ),
+        "messages": [
+            {
+                "role": "user",
+                "content": json.dumps(lines, ensure_ascii=False),
+            }
+        ],
+    }
+
+    headers = {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+    }
+    if ANTHROPIC_API_KEY.startswith("sk-ant-usr-"):
+        headers["Authorization"] = f"Bearer {ANTHROPIC_API_KEY}"
+    else:
+        headers["x-api-key"] = ANTHROPIC_API_KEY
+
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            blocks = data.get("content") or []
+            text_out = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+            translated = _extract_json_array(text_out)
+            if translated and len(translated) == len(lines):
+                return translated
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            with _CACHE_LOCK:
+                _CLOUD_AI_DISABLED = True
+            print(f"Cloud AI auth failed ({e.code}); falling back to Google/MyMemory.")
+    except Exception as e:
+        print(f"Cloud AI request error: {e}")
+
+    return None
+
+
 def translate_google_batch(lines: list[str], source_lang: str = "auto", target_lang: str = "ckb") -> list[str] | None:
-    prepared_lines = [apply_glossary(line) for line in lines]
-    joined = SEP.join(prepared_lines)
+    joined = SEP.join(lines)
     params = urllib.parse.urlencode({
         "client": "gtx",
         "sl": source_lang,
@@ -232,12 +259,10 @@ def translate_google_batch(lines: list[str], source_lang: str = "auto", target_l
     return None
 
 
-def translate_mymemory_line(line: str, source_lang: str = "en", target_lang: str = "ckb-IQ") -> str:
-    prepared = apply_glossary(line)
-    src = "tr" if source_lang == "tr" else "en"
-    params = urllib.parse.urlencode({
-        "q": prepared,
-        "langpair": f"{src}|{target_lang}",
+def translate_mymemory_line(line: str, target_lang: str = "ckb-IQ") -> str:
+    params = urllib.request.urlencode({
+        "q": line,
+        "langpair": f"en|{target_lang}",
     })
     url = f"https://api.mymemory.translated.net/get?{params}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -249,7 +274,7 @@ def translate_mymemory_line(line: str, source_lang: str = "en", target_lang: str
                 return translated.strip()
     except Exception:
         pass
-    return prepared
+    return line
 
 
 def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int, str]]:
@@ -277,21 +302,21 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
             to_translate_lines.append(clean_line)
 
     if to_translate_lines:
-        src_lang = detect_source_lang(" ".join(to_translate_lines))
-        batch_translated = translate_google_batch(to_translate_lines, source_lang="auto")
+        batch_translated = translate_claude_batch(to_translate_lines)
+
+        if batch_translated is None:
+            batch_translated = translate_google_batch(to_translate_lines)
+
         if batch_translated is None:
             mid = len(to_translate_lines) // 2
             if mid > 0:
-                left = translate_google_batch(to_translate_lines[:mid], source_lang="auto")
-                right = translate_google_batch(to_translate_lines[mid:], source_lang="auto")
+                left = translate_google_batch(to_translate_lines[:mid])
+                right = translate_google_batch(to_translate_lines[mid:])
                 if left is not None and right is not None:
                     batch_translated = left + right
 
         if batch_translated is None:
-            batch_translated = [
-                translate_mymemory_line(line, source_lang=src_lang)
-                for line in to_translate_lines
-            ]
+            batch_translated = [translate_mymemory_line(line) for line in to_translate_lines]
 
         for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
             polished = polish_sorani_text(trans_line)
@@ -302,293 +327,78 @@ def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int
     return results
 
 
-def get_whisper_model():
-    global _WHISPER_MODEL
-    with _WHISPER_LOCK:
-        if _WHISPER_MODEL is None:
-            from faster_whisper import WhisperModel
-            _WHISPER_MODEL = WhisperModel(WHISPER_MODEL_NAME, device="cpu", compute_type="int8")
-    return _WHISPER_MODEL
-
-
-def extract_audio_wav(video_path: str, wav_path: str) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        video_path,
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-sample_fmt",
-        "s16",
-        wav_path,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or "ffmpeg failed to extract audio.")
-
-
-def load_wav_float32(wav_path: str) -> np.ndarray:
-    with wave.open(wav_path, "rb") as wf:
-        frames = wf.readframes(wf.getnframes())
-    audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-    return audio
-
-
-def transcribe_video_segments(video_path: str, tmp_dir: str) -> list[TimedSegment]:
-    wav_path = os.path.join(tmp_dir, "audio.wav")
-    extract_audio_wav(video_path, wav_path)
-
-    model = get_whisper_model()
-    audio_data = load_wav_float32(wav_path)
-    segments, _ = model.transcribe(
-        audio_data,
-        beam_size=5,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 300},
-        condition_on_previous_text=False,
-        word_timestamps=True,
-    )
-
-    out: list[TimedSegment] = []
-    for seg in segments:
-        text = (seg.text or "").strip()
-        if not text:
-            continue
-        words: list[tuple[float, float, str]] = []
-        for w in seg.words or []:
-            w_text = (w.word or "").strip()
-            if w_text:
-                words.append((float(w.start), float(w.end), w_text))
-        out.append(TimedSegment(
-            start=float(seg.start),
-            end=float(seg.end),
-            text=text,
-            words=words,
-        ))
-    return out
-
-
-def segments_to_timed_blocks(segments: list[TimedSegment], translated_texts: list[str]) -> list[SubtitleBlock]:
-    blocks: list[SubtitleBlock] = []
-    prev_end = 0.0
-
-    for seg, ku_text in zip(segments, translated_texts):
-        ku_words = ku_text.split()
-        if not ku_words:
-            continue
-
-        if seg.words:
-            # دابەشکردنی دەقی سۆرانی بەسەر گرووپە کورتەکان بەپێی کاتی وشەکان
-            total_w = len(seg.words)
-            idx = 0
-            while idx < len(ku_words):
-                chunk_ku = ku_words[idx : idx + WORDS_PER_CHUNK]
-                w_start_idx = min(total_w - 1, int((idx / max(1, len(ku_words))) * total_w))
-                w_end_idx = min(total_w - 1, int(((idx + len(chunk_ku) - 1) / max(1, len(ku_words))) * total_w))
-
-                start = max(seg.words[w_start_idx][0], prev_end)
-                end = max(seg.words[w_end_idx][1], start + 0.35)
-                if end - start > 3.5:
-                    end = start + 3.5
-                prev_end = end
-
-                blocks.append(SubtitleBlock(
-                    index=len(blocks) + 1,
-                    timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
-                    content=" ".join(chunk_ku),
-                ))
-                idx += WORDS_PER_CHUNK
-        else:
-            start = max(seg.start, prev_end)
-            end = min(max(seg.end, start + 0.5), start + 3.0)
-            prev_end = end
-            blocks.append(SubtitleBlock(
-                index=len(blocks) + 1,
-                timing=f"{format_srt_timestamp(start)} --> {format_srt_timestamp(end)}",
-                content=ku_text,
-            ))
-
-    return blocks
-
-
-def burn_srt_into_video(video_path: str, srt_path: str, out_video_path: str) -> None:
-    escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-    style = (
-        f"FontName={SUBTITLE_FONT},FontSize=20,PrimaryColour=&H00FFFFFF,"
-        "BackColour=&H80000000,OutlineColour=&H00000000,"
-        "BorderStyle=3,Outline=1,Shadow=0,Alignment=2,MarginV=28"
-    )
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        video_path,
-        "-vf",
-        f"subtitles='{escaped_srt}':charenc=UTF-8:force_style='{style}'",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "22",
-        "-c:a",
-        "aac",
-        "-movflags",
-        "+faststart",
-        out_video_path,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or "ffmpeg failed to burn subtitles into video.")
-
-
-async def translate_lines_fast(lines: list[str], status_msg) -> list[str]:
-    total = len(lines)
-    indexed_items = [(i, line) for i, line in enumerate(lines)]
-    batches = [indexed_items[i : i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
-    translated: list[str] = [""] * total
-
-    loop = asyncio.get_running_loop()
-    completed = 0
-    last_pct = -1
-
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        futures = [loop.run_in_executor(executor, translate_batch_worker, b) for b in batches]
-        for fut in asyncio.as_completed(futures):
-            batch_res = await fut
-            for idx, ku_text in batch_res:
-                translated[idx] = ku_text
-            completed += len(batch_res)
-            pct = int((completed / total) * 100)
-            if pct >= last_pct + 15 or completed == total:
-                last_pct = pct
-                try:
-                    await status_msg.edit_text(
-                        f"Translating... {pct}% ({completed}/{total} lines)"
-                    )
-                except Exception:
-                    pass
-
-    return translated
-
-
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Send an .srt file to translate it into Sorani Kurdish, or send a video to generate .srt and burn subtitles."
+        "Please send an .srt file to translate the sentences into Kurdish."
     )
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.message.document
-    if not doc:
+    if not doc or not (doc.file_name or "").lower().endswith(".srt"):
+        await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    file_name = doc.file_name or "subtitle.srt"
-    if file_name.lower().endswith(".srt"):
-        status_msg = await update.message.reply_text("Translating your .srt file (fast mode)...")
-        try:
-            with tempfile.TemporaryDirectory() as tmp_dir:
-                input_path = os.path.join(tmp_dir, file_name)
-                output_path = os.path.join(tmp_dir, f"sorani_{file_name}")
+    status_msg = await update.message.reply_text("Translating your .srt file (Cloud AI + fast fallback)...")
 
-                tg_file = await doc.get_file()
-                await tg_file.download_to_drive(input_path)
-
-                with open(input_path, "r", encoding="utf-8-sig", errors="replace") as f:
-                    subtitles = parse_srt(f.read())
-
-                if not subtitles:
-                    await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
-                    return
-
-                translated_lines = await translate_lines_fast([s.content for s in subtitles], status_msg)
-                for sub, ku_text in zip(subtitles, translated_lines):
-                    sub.content = ku_text
-
-                srt_output = compose_srt(subtitles)
-                with open(output_path, "w", encoding="utf-8") as f:
-                    f.write(srt_output)
-
-                with open(output_path, "rb") as f:
-                    await update.message.reply_document(
-                        document=f,
-                        filename=f"sorani_{file_name}",
-                        caption=f"Done! Translated {len(subtitles)} lines into Sorani Kurdish.",
-                    )
-
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
-        except Exception as e:
-            await status_msg.edit_text(f"Translation failed: {e}")
-    elif (doc.mime_type or "").startswith("video/"):
-        await _process_video_file(update, doc, file_name)
-    else:
-        await update.message.reply_text("Please send a valid .srt file or a video.")
-
-
-async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    media = update.message.video or update.message.animation
-    if not media:
-        return
-    file_name = getattr(media, "file_name", None) or "video.mp4"
-    await _process_video_file(update, media, file_name)
-
-
-async def _process_video_file(update: Update, media, file_name: str) -> None:
-    status_msg = await update.message.reply_text("Extracting speech from video...")
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            input_video = os.path.join(tmp_dir, file_name)
-            srt_path = os.path.join(tmp_dir, "sorani_subtitles.srt")
-            output_video = os.path.join(
-                tmp_dir,
-                f"subtitled_{file_name if file_name.lower().endswith('.mp4') else 'video.mp4'}",
-            )
+            input_path = os.path.join(tmp_dir, doc.file_name)
+            output_path = os.path.join(tmp_dir, f"sorani_{doc.file_name}")
 
-            tg_file = await media.get_file()
-            await tg_file.download_to_drive(input_video)
+            tg_file = await doc.get_file()
+            await tg_file.download_to_drive(input_path)
 
-            segments = await asyncio.to_thread(transcribe_video_segments, input_video, tmp_dir)
-            if not segments:
-                await status_msg.edit_text("No speech detected in this video.")
+            with open(input_path, "r", encoding="utf-8-sig", errors="replace") as f:
+                subtitles = parse_srt(f.read())
+
+            if not subtitles:
+                await status_msg.edit_text("Could not read any subtitle blocks from this .srt file.")
                 return
 
-            await status_msg.edit_text(f"Detected {len(segments)} lines. Translating to Sorani Kurdish...")
-            translated_lines = await translate_lines_fast([s.text for s in segments], status_msg)
-            subtitles = segments_to_timed_blocks(segments, translated_lines)
+            total = len(subtitles)
+            indexed_items = [(i, sub.content) for i, sub in enumerate(subtitles)]
+            batches = [indexed_items[i : i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
+
+            loop = asyncio.get_running_loop()
+            completed = 0
+            last_pct = -1
+
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                futures = [loop.run_in_executor(executor, translate_batch_worker, b) for b in batches]
+                for fut in asyncio.as_completed(futures):
+                    batch_res = await fut
+                    for idx, ku_text in batch_res:
+                        subtitles[idx].content = ku_text
+                    completed += len(batch_res)
+                    pct = int((completed / total) * 100)
+                    if pct >= last_pct + 15 or completed == total:
+                        last_pct = pct
+                        try:
+                            await status_msg.edit_text(
+                                f"Translating... {pct}% ({completed}/{total} lines)"
+                            )
+                        except Exception:
+                            pass
 
             srt_output = compose_srt(subtitles)
-            with open(srt_path, "w", encoding="utf-8") as f:
+            with open(output_path, "w", encoding="utf-8") as f:
                 f.write(srt_output)
 
-            await status_msg.edit_text("Burning Kurdish subtitles into video...")
-            await asyncio.to_thread(burn_srt_into_video, input_video, srt_path, output_video)
-
-            with open(srt_path, "rb") as sf:
+            with open(output_path, "rb") as f:
                 await update.message.reply_document(
-                    document=sf,
-                    filename="sorani_subtitles.srt",
-                    caption="Generated Sorani Kurdish .srt file.",
-                )
-
-            with open(output_video, "rb") as vf:
-                await update.message.reply_video(
-                    video=vf,
-                    caption="Video with Sorani Kurdish subtitles.",
-                    supports_streaming=True,
+                    document=f,
+                    filename=f"sorani_{doc.file_name}",
+                    caption=f"Done! Translated {total} lines into Sorani Kurdish.",
                 )
 
         try:
             await status_msg.delete()
         except Exception:
             pass
+
     except Exception as e:
-        await status_msg.edit_text(f"Video processing failed: {e}")
+        await status_msg.edit_text(f"Translation failed: {e}")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -598,10 +408,9 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(MessageHandler(filters.VIDEO | filters.ANIMATION, handle_video))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (sentence-translated word-timed SRT + video burn mode)...")
+    print("Bot is running (Cloud AI SRT translation mode)...")
     app.run_polling()
 
 
