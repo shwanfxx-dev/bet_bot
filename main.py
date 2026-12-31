@@ -23,7 +23,7 @@ from pathlib import Path
 import re
 import tempfile
 from dotenv import load_dotenv
-from deep_translator import GoogleTranslator
+from deep_translator import GoogleTranslator, MyMemoryTranslator
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -50,9 +50,6 @@ if not BOT_TOKEN:
 
 ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "2"))
-
-# وەرگێڕی تورکی بۆ کوردی
-translator = GoogleTranslator(source="tr", target="ku")
 
 CUSTOM_GLOSSARY = {
     "son of a bitch": "کوڕی قەحپە",
@@ -123,14 +120,27 @@ def compose_srt(blocks: list[SubtitleBlock]) -> str:
 
 
 def translate_text(text: str) -> str:
-    if not text.strip():
+    cleaned = text.strip()
+    if not cleaned:
         return text
+    
+    # 1. هەوڵدان بە Google Translator
     try:
-        translated = translator.translate(text)
-        return translated if translated else text
+        translated = GoogleTranslator(source="tr", target="ku").translate(cleaned)
+        if translated and translated.strip():
+            return translated
     except Exception as e:
-        logger.error(f"Translation error for text '{text}': {e}")
-        return text
+        logger.warning(f"GoogleTranslator failed: {e}, switching to fallback...")
+
+    # 2. جێگرەوەی یەکجار بەهێز (MyMemory Translator) بۆ هۆستینگ
+    try:
+        translated = MyMemoryTranslator(source="tr", target="ku").translate(cleaned)
+        if translated and translated.strip():
+            return translated
+    except Exception as e:
+        logger.error(f"MyMemoryTranslator failed: {e}")
+
+    return text
 
 
 def apply_glossary(text: str) -> str:
@@ -181,10 +191,10 @@ def process_subtitle_line(raw_content: str) -> str:
         cleaned = line.strip()
         if not cleaned:
             continue
-        # 1. وەرگێڕانی تورکی بۆ کوردی
+        # وەرگێڕانی تورکی بۆ کوردی بە سیستەمی دووانەیی
         translated = translate_text(cleaned)
         
-        # 2. پاککردنەوە و ڕێکخستنی سۆرانی
+        # پاککردنەوە و ڕێکخستنی سۆرانی
         with_glossary = apply_glossary(apply_name_and_word_fixes(translated))
         no_punct = FORBIDDEN_PUNCT_PATTERN.sub(" ", with_glossary)
         no_punct = no_punct.replace('"', "").replace("'", "")
@@ -267,7 +277,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    logger.info("Bot is running on FadeHost with auto-dependency installer...")
+    logger.info("Bot is running on FadeHost with robust fallback translator...")
     app.run_polling()
 
 
