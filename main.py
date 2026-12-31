@@ -1,6 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,13 @@ import tempfile
 from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
+
+# سەد و ڕێکخستنی لۆگ
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=True)
@@ -19,6 +27,7 @@ BOT_TOKEN = (
     or os.getenv("TOKEN")
     or ""
 ).strip()
+
 if not BOT_TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN is missing in .env / environment variables.")
 
@@ -210,11 +219,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
     except Exception as e:
+        logger.error(f"Processing failed: {e}")
         await status_msg.edit_text(f"Processing failed: {e}")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    print(f"Telegram error: {context.error}")
+    logger.error(f"Telegram error: {context.error}")
 
 
 def main():
@@ -222,7 +232,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print("Bot is running (offline mode: no AI, no API)...")
+    logger.info("Bot is running (offline mode: no AI, no API)...")
     app.run_polling()
 
 
