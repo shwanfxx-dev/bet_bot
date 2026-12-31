@@ -1,42 +1,28 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-import json
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
 import tempfile
-import threading
-import urllib.error
-import urllib.request
-from dataclasses import dataclass
 from dotenv import load_dotenv
 from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-GEMINI_API_KEY = (
-    os.getenv("GEMINI_API_KEY")
-    or os.getenv("GOOGLE_API_KEY")
-    or os.getenv("DEEPSEEK_API_KEY")
-    or os.getenv("GROK_API_KEY")
+BOT_TOKEN = (
+    os.getenv("TELEGRAM_BOT_TOKEN")
+    or os.getenv("BOT_TOKEN")
+    or os.getenv("TELEGRAM_TOKEN")
+    or os.getenv("TOKEN")
     or ""
 ).strip()
-if not GEMINI_API_KEY:
-    raise RuntimeError("GEMINI_API_KEY is missing in .env / environment variables.")
+if not BOT_TOKEN:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN is missing in .env / environment variables.")
 
-GEMINI_BASE_URL = (
-    os.getenv("GEMINI_BASE_URL")
-    or "https://generativelanguage.googleapis.com/v1beta/openai"
-).rstrip("/").strip()
-
-raw_model = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
-MODEL = raw_model.removeprefix("models/").strip() or "gemini-3.5-flash-lite"
 ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))
-
-BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "30"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "2"))
 
 CUSTOM_GLOSSARY = {
@@ -68,8 +54,6 @@ NAME_AND_WORD_FIXES = {
 }
 
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
-_CACHE_LOCK = threading.Lock()
-_TRANSLATION_CACHE: dict[str, str] = {}
 
 
 @dataclass
@@ -150,138 +134,27 @@ def normalize_sorani_text(text: str) -> str:
     return apply_name_and_word_fixes(t)
 
 
-def polish_sorani_text(text: str) -> str:
-    with_glossary = apply_glossary(apply_name_and_word_fixes(text))
-    cleaned = FORBIDDEN_PUNCT_PATTERN.sub(" ", with_glossary)
-    cleaned = cleaned.replace('"', "").replace("'", "")
-    cleaned = normalize_sorani_text(cleaned)
-    cleaned = apply_glossary(cleaned)
-    cleaned = apply_name_and_word_fixes(cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
-
-
-def _call_gemini_openai_compat(system: str, payload_json: str) -> str:
-    body = {
-        "model": MODEL,
-        "max_tokens": 8192,
-        "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": payload_json},
-        ],
-    }
-    endpoint = f"{GEMINI_BASE_URL}/chat/completions"
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {GEMINI_API_KEY}",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
-
-
-def _call_gemini_native(system: str, payload_json: str) -> str:
-    body = {
-        "system_instruction": {"parts": [{"text": system}]},
-        "contents": [{"role": "user", "parts": [{"text": payload_json}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 8192,
-            "responseMimeType": "application/json",
-        },
-    }
-    endpoint = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-        f"?key={GEMINI_API_KEY}"
-    )
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    candidates = data.get("candidates") or []
-    parts = (((candidates[0] if candidates else {}).get("content") or {}).get("parts")) or []
-    return "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-
-
-def translate_gemini(lines: list[str]) -> list[str]:
-    payload = {str(i): line for i, line in enumerate(lines)}
-    payload_json = json.dumps(payload, ensure_ascii=False)
-    system = (
-        "Translate these movie subtitle lines into natural Central Kurdish (Sorani) "
-        "in Arabic script. Do not censor. Keep tags like <i>. "
-        "Always wrap every person name, city name and country name in “ ” "
-        "(for example “شوان” or “تورکیا”), with any Kurdish suffix outside the quotes. "
-        "Use this glossary where it fits: "
-        + json.dumps(CUSTOM_GLOSSARY, ensure_ascii=False)
-        + ". Reply with only a JSON object using exactly the same keys."
-    )
-
-    try:
-        out = _call_gemini_openai_compat(system, payload_json)
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        if e.code in (400, 404):
-            try:
-                out = _call_gemini_native(system, payload_json)
-            except urllib.error.HTTPError as e2:
-                err_body2 = e2.read().decode("utf-8", errors="replace")
-                raise RuntimeError(f"Gemini HTTP {e2.code}: {err_body2}") from e2
-        else:
-            raise RuntimeError(f"Gemini HTTP {e.code}: {err_body}") from e
-
-    try:
-        parsed = json.loads(out[out.index("{") : out.rindex("}") + 1])
-        return [str(parsed[key]) for key in payload]
-    except (ValueError, KeyError, json.JSONDecodeError):
-        if len(lines) == 1:
-            return lines
-        mid = len(lines) // 2
-        return translate_gemini(lines[:mid]) + translate_gemini(lines[mid:])
-
-
-def translate_batch_worker(batch_items: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    results: list[tuple[int, str]] = []
-    to_translate_indices: list[int] = []
-    to_translate_lines: list[str] = []
-
-    for orig_idx, raw_content in batch_items:
-        clean_line = " ".join(raw_content.splitlines()).strip()
-        if not clean_line:
-            results.append((orig_idx, ""))
+def process_subtitle_line(raw_content: str) -> str:
+    lines = raw_content.splitlines()
+    processed_lines: list[str] = []
+    for line in lines:
+        cleaned = line.strip()
+        if not cleaned:
             continue
-        if re.search(r"[\u0600-\u06FF]", clean_line):
-            results.append((orig_idx, polish_sorani_text(clean_line)))
-            continue
-        with _CACHE_LOCK:
-            cached = _TRANSLATION_CACHE.get(clean_line)
-        if cached is not None:
-            results.append((orig_idx, cached))
-        else:
-            to_translate_indices.append(orig_idx)
-            to_translate_lines.append(clean_line)
-
-    if to_translate_lines:
-        batch_translated = translate_gemini(to_translate_lines)
-        for orig_idx, src_line, trans_line in zip(to_translate_indices, to_translate_lines, batch_translated):
-            polished = polish_sorani_text(trans_line)
-            with _CACHE_LOCK:
-                _TRANSLATION_CACHE[src_line] = polished
-            results.append((orig_idx, polished))
-
-    return results
+        with_glossary = apply_glossary(apply_name_and_word_fixes(cleaned))
+        no_punct = FORBIDDEN_PUNCT_PATTERN.sub(" ", with_glossary)
+        no_punct = no_punct.replace('"', "").replace("'", "")
+        normalized = normalize_sorani_text(no_punct)
+        normalized = apply_glossary(normalized)
+        normalized = apply_name_and_word_fixes(normalized)
+        final_line = re.sub(r"\s+", " ", normalized).strip()
+        if final_line:
+            processed_lines.append(final_line)
+    return "\n".join(processed_lines)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Please send an .srt file to translate the sentences into Kurdish.")
+    await update.message.reply_text("Please send an .srt file to process (offline mode, no AI/API).")
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -292,7 +165,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Translating your .srt file (Gemini AI mode)...")
+    status_msg = await update.message.reply_text("Processing your .srt file (no AI / no API)...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -310,27 +183,15 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
 
             total = len(subtitles)
-            indexed_items = [(i, sub.content) for i, sub in enumerate(subtitles)]
-            batches = [indexed_items[i : i + BATCH_SIZE] for i in range(0, total, BATCH_SIZE)]
-
             loop = asyncio.get_running_loop()
-            completed = 0
-            last_pct = -1
 
             with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-                futures = [loop.run_in_executor(executor, translate_batch_worker, b) for b in batches]
-                for fut in asyncio.as_completed(futures):
-                    batch_res = await fut
-                    for idx, ku_text in batch_res:
-                        subtitles[idx].content = ku_text
-                    completed += len(batch_res)
-                    pct = int((completed / total) * 100)
-                    if pct >= last_pct + 15 or completed == total:
-                        last_pct = pct
-                        try:
-                            await status_msg.edit_text(f"Translating... {pct}% ({completed}/{total} lines)")
-                        except Exception:
-                            pass
+                contents = [sub.content for sub in subtitles]
+                processed = await loop.run_in_executor(
+                    executor, lambda items: [process_subtitle_line(x) for x in items], contents
+                )
+                for sub, new_text in zip(subtitles, processed):
+                    sub.content = new_text
 
             srt_output = compose_srt(subtitles)
             with open(output_path, "w", encoding="utf-8") as f:
@@ -340,7 +201,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_document(
                     document=f,
                     filename=f"sorani_{doc.file_name}",
-                    caption=f"Done! Translated {total} lines into Sorani Kurdish.",
+                    caption=f"Done! Processed {total} lines (offline mode, no AI/API).",
                 )
 
         try:
@@ -349,7 +210,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
     except Exception as e:
-        await status_msg.edit_text(f"Translation failed: {e}")
+        await status_msg.edit_text(f"Processing failed: {e}")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -361,7 +222,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    print(f"Bot is running (Gemini AI: {MODEL} @ {GEMINI_BASE_URL})...")
+    print("Bot is running (offline mode: no AI, no API)...")
     app.run_polling()
 
 
