@@ -1,3 +1,19 @@
+import sys
+import subprocess
+
+# پشکنیین و دابەزاندنی خۆکارانەی کتابخانەکان بۆ هۆستینگەکانی وەکو FadeHost
+required_packages = {
+    "telegram": "python-telegram-bot",
+    "dotenv": "python-dotenv",
+    "deep_translator": "deep-translator",
+}
+
+for module_name, package_name in required_packages.items():
+    try:
+        __import__(module_name)
+    except ImportError:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", package_name])
+
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -7,10 +23,11 @@ from pathlib import Path
 import re
 import tempfile
 from dotenv import load_dotenv
+from deep_translator import GoogleTranslator
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters
 
-# سەد و ڕێکخستنی لۆگ
+# ڕێکخستنی لۆگ
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
@@ -33,6 +50,9 @@ if not BOT_TOKEN:
 
 ALLOWED_USER = int(os.getenv("ALLOWED_USER_ID", "0"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "2"))
+
+# وەرگێڕی تورکی بۆ کوردی
+translator = GoogleTranslator(source="tr", target="ku")
 
 CUSTOM_GLOSSARY = {
     "son of a bitch": "کوڕی قەحپە",
@@ -102,6 +122,17 @@ def compose_srt(blocks: list[SubtitleBlock]) -> str:
     return "\n\n".join(out) + ("\n" if out else "")
 
 
+def translate_text(text: str) -> str:
+    if not text.strip():
+        return text
+    try:
+        translated = translator.translate(text)
+        return translated if translated else text
+    except Exception as e:
+        logger.error(f"Translation error for text '{text}': {e}")
+        return text
+
+
 def apply_glossary(text: str) -> str:
     result = text
     for eng_word in sorted(CUSTOM_GLOSSARY.keys(), key=len, reverse=True):
@@ -150,7 +181,11 @@ def process_subtitle_line(raw_content: str) -> str:
         cleaned = line.strip()
         if not cleaned:
             continue
-        with_glossary = apply_glossary(apply_name_and_word_fixes(cleaned))
+        # 1. وەرگێڕانی تورکی بۆ کوردی
+        translated = translate_text(cleaned)
+        
+        # 2. پاککردنەوە و ڕێکخستنی سۆرانی
+        with_glossary = apply_glossary(apply_name_and_word_fixes(translated))
         no_punct = FORBIDDEN_PUNCT_PATTERN.sub(" ", with_glossary)
         no_punct = no_punct.replace('"', "").replace("'", "")
         normalized = normalize_sorani_text(no_punct)
@@ -163,7 +198,7 @@ def process_subtitle_line(raw_content: str) -> str:
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Please send an .srt file to process (offline mode, no AI/API).")
+    await update.message.reply_text("Please send a Turkish .srt file to translate and process into Sorani Kurdish.")
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -174,7 +209,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Please send a valid .srt file.")
         return
 
-    status_msg = await update.message.reply_text("Processing your .srt file (no AI / no API)...")
+    status_msg = await update.message.reply_text("Translating and processing your .srt file to Sorani Kurdish...")
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -210,7 +245,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_document(
                     document=f,
                     filename=f"sorani_{doc.file_name}",
-                    caption=f"Done! Processed {total} lines (offline mode, no AI/API).",
+                    caption=f"Done! Translated and processed {total} lines to Sorani Kurdish.",
                 )
 
         try:
@@ -232,7 +267,7 @@ def main():
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_error_handler(error_handler)
-    logger.info("Bot is running (offline mode: no AI, no API)...")
+    logger.info("Bot is running on FadeHost with auto-dependency installer...")
     app.run_polling()
 
 
