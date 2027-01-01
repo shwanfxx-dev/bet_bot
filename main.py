@@ -17,7 +17,7 @@ BATCH_SIZE = int(os.getenv("SRT_BATCH_SIZE", "40"))
 MAX_WORKERS = int(os.getenv("SRT_WORKERS", "8"))
 SEP = "\n<<<SRT_SEP>>>\n"
 
-# فەرهەنگی جنێو و دەستەواژەکان (ئینگلیزی + تورکی، بەبێ سانسۆر، بەبێ «قوز» و «کێر»)
+# فەرهەنگی جنێو و دەستەواژەکان (ئینگلیزی + تورکی)
 CUSTOM_GLOSSARY = {
     "son of a bitch": "کوڕی قەحپە",
     "sons of bitches": "کوڕانی قەحپە",
@@ -49,14 +49,50 @@ CUSTOM_GLOSSARY = {
     "bok": "پیسایی",
 }
 
-# چاککردنی هەڵەی ح/هـ و شێوازی نووسینی ناو و وشەکان
-NAME_AND_WORD_FIXES = {
+# ناوی کەسەکان بۆ ئەوەی هەمیشە بە ڕێنووسی ڕاست دەرچن (تورکی/ئینگلیزی -> کوردی)
+PERSON_NAMES = {
+    "şvan": "شوان",
+    "şiwan": "شوان",
+    "shwan": "شوان",
+    "hulya": "هولیا",
+    "holya": "هولیا",
     "حولیا": "هولیا",
     "حوليا": "هولیا",
-    "هوليا": "هولیا",
-    "holya": "هولیا",
-    "hulya": "هولیا",
+    "erol": "ئیرۆل",
+    "mehmet": "مەهمەت",
+    "ahmet": "ئەحمەد",
+    "ali": "عەلی",
+    "ayşe": "عایشە",
+    "fatma": "فاتیح",
+    "can": "جان",
+    "cem": "جەم",
+    "deniz": "دەنیز",
 }
+
+# ناوی شار و وڵاتەکان (جیهانی و ناوخۆیی)
+PLACES_AND_COUNTRIES = {
+    "türkiye": "تورکیا",
+    "turkey": "تورکیا",
+    "türkiyede": "لە تورکیا",
+    "türkiye'de": "لە تورکیا",
+    "istanbul": "ئەستەنبوڵ",
+    "ankara": "ئەنقەرە",
+    "izmir": "ئێزمیر",
+    "bursa": "بۆرسە",
+    "antalya": "ئانتالیا",
+    "amed": "ئامەد",
+    "diyarbakır": "ئامەد",
+    "hewlêr": "هەولێر",
+    "erbil": "هەولێر",
+    "slemani": "سلێمانی",
+    "sulaymaniyah": "سلێمانی",
+    "dhok": "دهۆک",
+    "iraq": "عێراق",
+    "türkiyeden": "لە تورکیاوە",
+}
+
+# کۆی گشتی هەموو چاککردنەوەکان بۆ ئاسانکاری
+NAME_AND_WORD_FIXES = {**PERSON_NAMES, **PLACES_AND_COUNTRIES}
 
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
 TURKISH_CHARS_PATTERN = re.compile(r"[ğüşiöçĞÜŞİÖÇ]")
@@ -142,7 +178,6 @@ def normalize_sorani_text(text: str) -> str:
         (r"\bلە\s+گەڕەکم\b", "لە گەڕەکەم"),
         (r"\bگەرەکم\b", "گەڕەکەم"),
         (r"\bگەرەک\b", "گەڕەک"),
-        (r"\bمەرەکم\b", "مەڕەکەم"),
         (r"\bئەوەی کە\b", "کە"),
         (r"\bمن دەبێت\b", "دەبێت"),
         (r"\bتۆ دەبێت\b", "دەبێت"),
@@ -150,15 +185,12 @@ def normalize_sorani_text(text: str) -> str:
         (r"\bلە سەر\b", "لەسەر"),
         (r"\bلە ناو\b", "لەناو"),
         (r"\bبە هۆی\b", "بەهۆی"),
-        (r"\bئەمە چییە\b", "ئەمە چییە"),
         (r"\bمن نامەوێت\b", "نامەوێت"),
         (r"\bتۆ نازانیت\b", "نازانیت"),
         (r"\bوازم\s+لێ\s+بهێنە\b", "وازم لێبهێنە"),
-        (r"\bمن\s+ئەم\s+گەوادە\s+دەکوژم\b", "ئەم گەوادە دەکوژم"),
-        (r"\bئەم\s+گەوادە\s+دەکوژم\b", "ئەم گەوادە دەکوژم"),
     ]
     for pat, rep in replacements:
-        t = re.sub(pat, rep, t)
+        t = re.sub(pat, rep, t, flags=re.IGNORECASE)
 
     t = re.sub(r"\b([ئ-ی]+)(ر)م\b", r"\1ڕم", t)
     t = apply_name_and_word_fixes(t)
