@@ -49,8 +49,10 @@ CUSTOM_GLOSSARY = {
     "bok": "پیسایی",
 }
 
-# ناوی کەسەکان بۆ ئەوەی هەمیشە بە ڕێنووسی ڕاست دەرچن (تورکی/ئینگلیزی -> کوردی)
+# ناوی کەسەکان (بۆ ڕێگریکردن لەوەی گووگڵ وەک وشەی ئاسایی وەریانگێڕێت)
 PERSON_NAMES = {
+    "rüya": "ڕویا",
+    "ruya": "ڕویا",
     "şvan": "شوان",
     "şiwan": "شوان",
     "shwan": "شوان",
@@ -63,13 +65,12 @@ PERSON_NAMES = {
     "ahmet": "ئەحمەد",
     "ali": "عەلی",
     "ayşe": "عایشە",
-    "fatma": "فاتیح",
     "can": "جان",
     "cem": "جەم",
     "deniz": "دەنیز",
 }
 
-# ناوی شار و وڵاتەکان (جیهانی و ناوخۆیی)
+# ناوی شار و وڵاتەکان
 PLACES_AND_COUNTRIES = {
     "türkiye": "تورکیا",
     "turkey": "تورکیا",
@@ -91,7 +92,6 @@ PLACES_AND_COUNTRIES = {
     "türkiyeden": "لە تورکیاوە",
 }
 
-# کۆی گشتی هەموو چاککردنەوەکان بۆ ئاسانکاری
 NAME_AND_WORD_FIXES = {**PERSON_NAMES, **PLACES_AND_COUNTRIES}
 
 FORBIDDEN_PUNCT_PATTERN = re.compile(r"[.,!:;،؛؟?…]+")
@@ -170,7 +170,7 @@ def detect_source_lang(text: str) -> str:
 
 
 def normalize_sorani_text(text: str) -> str:
-    """چاککردنی ڕێنووس و داڕشتنی کوردی سۆرانی بۆ شێوازی سروشتی"""
+    """ڕاستکردنەوەی هەڵە باوەکانی وەرگێڕی گووگڵ و ڕێزمانی کوردی سۆرانی"""
     t = text.replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
 
     replacements = [
@@ -188,6 +188,9 @@ def normalize_sorani_text(text: str) -> str:
         (r"\bمن نامەوێت\b", "نامەوێت"),
         (r"\bتۆ نازانیت\b", "نازانیت"),
         (r"\bوازم\s+لێ\s+بهێنە\b", "وازم لێبهێنە"),
+        (r"\bمن\s+دەمەوێت\b", "دەمەوێت"),
+        (r"\bمن\s+دەبینم\b", "دەبینم"),
+        (r"\bمن\s+دەزانم\b", "دەزانم"),
     ]
     for pat, rep in replacements:
         t = re.sub(pat, rep, t, flags=re.IGNORECASE)
@@ -209,7 +212,8 @@ def polish_sorani_text(text: str) -> str:
 
 
 def translate_google_batch(lines: list[str], source_lang: str = "auto", target_lang: str = "ckb") -> list[str] | None:
-    prepared_lines = [apply_glossary(line) for line in lines]
+    # پێش ناردن بۆ گووگڵ، ناوەکان دەپارێزین و دەیانگوڕین بۆ کوردی
+    prepared_lines = [apply_glossary(apply_name_and_word_fixes(line)) for line in lines]
     joined = SEP.join(prepared_lines)
     params = urllib.parse.urlencode({
         "client": "gtx",
@@ -234,7 +238,7 @@ def translate_google_batch(lines: list[str], source_lang: str = "auto", target_l
 
 
 def translate_mymemory_line(line: str, source_lang: str = "en", target_lang: str = "ckb-IQ") -> str:
-    prepared = apply_glossary(line)
+    prepared = apply_glossary(apply_name_and_word_fixes(line))
     src = "tr" if source_lang == "tr" else "en"
     params = urllib.parse.urlencode({
         "q": prepared,
